@@ -85,6 +85,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 --------------------------------------------------------------------------------
+Microsoft Visual C++ v14 Redistributable (Windows installer only)
+
+The Windows installer includes Microsoft's unmodified VC_redist.x64.exe.
+Microsoft Corporation provides this component under its own license terms.
+https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
+
+--------------------------------------------------------------------------------
 ONNX Runtime Web (onnxruntime-web, onnxruntime-common)
 Files: the ONNX Runtime code compiled into the application and the WebAssembly
 runtime ort-wasm-simd-threaded.wasm and ort-wasm-simd-threaded.mjs

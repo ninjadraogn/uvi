@@ -26,6 +26,10 @@ node_modules
 /resources/openani/*.onnx
 /resources/openani/*.part
 
+# Кэш пакета Microsoft для установщика Windows.
+/build/VC_redist.x64.exe
+/build/VC_redist.x64.exe.*.part
+
 # Misc
 .DS_Store
 .fleet

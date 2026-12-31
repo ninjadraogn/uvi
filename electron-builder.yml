@@ -111,6 +111,8 @@ afterPack: build/after-pack.cjs
 win:
   executableName: Uvi
 nsis:
+  include: vc-redist.nsh
+  installerHeaderIcon: icon.ico
   artifactName: ${name}-${version}-setup.${ext}
   shortcutName: ${productName}
   uninstallDisplayName: ${productName}
