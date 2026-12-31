@@ -3,6 +3,7 @@ const { join } = require('node:path');
 const pruneOnnxruntime = require('./prune-onnxruntime.cjs');
 const packageStdio = require('./mcp-stdio.cjs');
 const packageSeatHelper = require('./seat-helper.cjs');
+const ensureVcRedist = require('./vc-redist.cjs');
 
 // Общая точка входа deb и AppImage. Выбор Ozone происходит до main.
 function installLinuxLauncher(context) {
@@ -16,5 +17,8 @@ module.exports = async function afterPack(context) {
   await pruneOnnxruntime(context);
   packageStdio(context);
   packageSeatHelper(context);
+  if (context.electronPlatformName === 'win32' && context.targets.some(t => t.name === 'nsis')) {
+    await ensureVcRedist();
+  }
   if (context.electronPlatformName === 'linux') installLinuxLauncher(context);
 };
