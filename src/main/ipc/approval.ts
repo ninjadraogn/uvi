@@ -3,6 +3,7 @@ import { join } from 'path';
 import { is } from '@electron-toolkit/utils';
 import type { ToolRisk } from '../agent/tools/registry';
 import { createThemedWindow } from './theme';
+import { hardenWebContents, SECURE_WEB_PREFERENCES } from '../security/electron-hardening';
 
 // ============================================
 // APPROVAL WINDOW — отдельное окно подтверждения вызова инструмента (домен `approval:`)
@@ -67,10 +68,12 @@ function createApprovalWindow(): BrowserWindow {
     title: 'Allow this action?',
     show: false,
     webPreferences: {
+      ...SECURE_WEB_PREFERENCES,
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
     },
   });
+
+  hardenWebContents(win, { allowExternalLinks: false });
 
   // Уровень 'floating' (как у компаньона; создаётся позже него — окажется поверх).
   // 'screen-saver' не используем — излишне высокий системный уровень.
@@ -142,12 +145,29 @@ function applyDecision(id: string, decision: ApprovalDecision): void {
   }
 }
 
-export function registerApprovalHandlers(): void {
-  // Renderer окна подтверждения на старте тянет текущий запрос (pull), затем
-  // слушает 'approval:request' (push) на смену головы очереди.
-  ipcMain.handle('approval:getRequest', () => queue[0] ?? null);
+function isTrustedApprovalSender(sender: Electron.WebContents): boolean {
+  return (
+    !!approvalWindow &&
+    !approvalWindow.isDestroyed() &&
+    sender.id === approvalWindow.webContents.id
+  );
+}
 
-  ipcMain.on('approval:decide', (_e, id: unknown, decision: unknown) => {
+export function registerApprovalHandlers(): void {
+  // Only the dedicated approval BrowserWindow may query or decide pending approvals.
+  ipcMain.handle('approval:getRequest', (event) => {
+    if (!isTrustedApprovalSender(event.sender)) {
+      console.warn('[Security] Rejected approval:getRequest from untrusted window', event.sender.id);
+      return null;
+    }
+    return queue[0] ?? null;
+  });
+
+  ipcMain.on('approval:decide', (event, id: unknown, decision: unknown) => {
+    if (!isTrustedApprovalSender(event.sender)) {
+      console.warn('[Security] Rejected approval:decide from untrusted window', event.sender.id);
+      return;
+    }
     if (typeof id !== 'string') return;
     if (decision !== 'allow' && decision !== 'allow-always' && decision !== 'deny') return;
     applyDecision(id, decision);

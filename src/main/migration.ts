@@ -4,6 +4,7 @@ import { createWriteStream } from 'node:fs';
 import { join } from 'node:path';
 import { getMainWindow, markQuitting } from './window';
 import { getWorkspaceDir } from './paths';
+import { buildScrubbedEnv } from './security/env';
 
 // При смене Team ID на macOS Squirrel.Mac отклонит обновление с новой подписью.
 // Переходный релиз предлагает скачать dmg. UI «Install» запускает помощник
@@ -114,14 +115,14 @@ export function quitAndInstallMigration(): void {
     `log "open exited rc=$?"`,
   ].join('\n');
   spawn('/bin/sh', ['-c', script], {
+    shell: false,
     detached: true,
     stdio: 'ignore',
-    env: {
-      ...process.env,
+    env: buildScrubbedEnv({
       APP_BUNDLE: bundleRoot,
       DMG_PATH: downloadedPath,
       MIG_LOG: join(getWorkspaceDir(), 'logs', 'migration-install.log'),
-    },
+    }),
   }).unref();
   app.quit();
 }

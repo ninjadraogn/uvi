@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { BrowserWindow } from 'electron';
 import type { CompanionRegion } from '../preload/api/companion';
+import { buildScrubbedEnv } from './security/env';
 
 // Заголовок для native/companion-seat/x11/input.go и отрезки в DIP.
 // Путь, XID окна и ширину полосы ресайза определяет только main.
@@ -47,7 +48,9 @@ export function bindX11Region(
   const page = win.webContents;
   const ipc = page.ipc;
   const child = spawn(path, ['--input-region', `--host-pid=${process.pid}`, `--companion=${xid}`], {
+    shell: false,
     stdio: ['pipe', 'pipe', 'ignore'],
+    env: buildScrubbedEnv(),
   });
   let closed = false;
   let sequence = 0;

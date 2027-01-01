@@ -51,7 +51,8 @@ import type { ModuleAvailability, ModuleId } from '../modules/types';
 import { identifyUtteranceSpeaker, isSpeakerIdEnabled, UNKNOWN_SPEAKER_LABEL } from '../speakers';
 import { applyWakeWordGate, readWakeWordSettings } from './wake-word';
 import { takePendingAttachments, processChatAttachments } from './attachments';
-import { readAllDocs } from '../context';
+import { readAllDocs, readDoc } from '../context';
+import { closeApprovalWindow } from '../ipc/approval';
 import { DEFAULT_USER_MD } from '../context/templates';
 import { listEnabledSkillsForPrompt, setSkillEnabled } from '../skills';
 import { store } from '../store';
@@ -244,7 +245,24 @@ class LeadingLabelFilter {
   }
 }
 
-// Убрать image/file-части из user-сообщений истории: контент сводится к строке из
+/** Maximum time an unattended approval prompt may wait before auto-denying (60s). */
+const APPROVAL_TIMEOUT_MS = 60_000;
+
+/** Simple line diff preview for USER.md approval dialog. */
+function computeLineDiff(before: string, after: string): string {
+  const prevLines = before.replace(/\r\n/g, '\n').split('\n');
+  const nextLines = after.replace(/\r\n/g, '\n').split('\n');
+  const out: string[] = [];
+  const max = Math.max(prevLines.length, nextLines.length);
+  for (let i = 0; i < max; i++) {
+    const a = prevLines[i];
+    const b = nextLines[i];
+    if (a === b) continue;
+    if (a !== undefined) out.push(`- ${a}`);
+    if (b !== undefined) out.push(`+ ${b}`);
+  }
+  return out.length > 0 ? out.join('\n') : '(no changes)';
+}
 // text-частей. Используется turnContext'ом, когда активная LLM не мультимодальна — текстовый
 // фолбэк ("[photo]"+caption в raw-обёртке) в text-части уже есть, смысл сообщения не теряется.
 function stripImageParts(messages: ModelMessage[]): ModelMessage[] {
@@ -348,8 +366,16 @@ export class Orchestrator {
   // пользователя (approveTool) или отменой хода (cancel → всем `deny`).
   private pendingApprovals = new Map<
     string,
-    { name: string; resolve: (decision: 'allow' | 'deny') => void }
+    {
+      name: string;
+      resolve: (decision: 'allow' | 'deny') => void;
+      timer?: ReturnType<typeof setTimeout>;
+    }
   >();
+  /** Ephemeral isolated message list for external/unattended turns (never touches this.messages). */
+  private isolatedTurnMessages: ModelMessage[] | null = null;
+  /** Restrictive tool allowlist for the current external turn (null = normal desktop turn). */
+  private turnAllowedTools: ReadonlySet<string> | null = null;
 
   constructor(emit: EmitFn) {
     // Событие хода продлевает таймаут. bumpWatchdog не заводит новый таймер,
@@ -785,6 +811,11 @@ export class Orchestrator {
   // и знакомстве. Сохраняем исходную историю в this.messages, даже когда
   // для новой модели без поддержки изображений убираем их из запроса.
   private turnContext(): ModelMessage[] {
+    if (this.isolatedTurnMessages) {
+      return this.visionAvailable()
+        ? this.isolatedTurnMessages
+        : stripImageParts(this.isolatedTurnMessages);
+    }
     const base = this.visionAvailable() ? this.messages : stripImageParts(this.messages);
     const notes: ModelMessage[] = [];
     if (this.speakerTurnNote) notes.push({ role: 'system', content: this.speakerTurnNote });
@@ -1032,6 +1063,7 @@ export class Orchestrator {
   approveTool(id: string, decision: ToolApprovalDecision): void {
     const pending = this.pendingApprovals.get(id);
     if (!pending) return;
+    if (pending.timer) clearTimeout(pending.timer);
     this.pendingApprovals.delete(id);
     if (decision === 'allow-always') addToAllowlist(pending.name);
     pending.resolve(decision === 'deny' ? 'deny' : 'allow');
@@ -1040,29 +1072,56 @@ export class Orchestrator {
   // Отклонить все висящие подтверждения (отмена хода): ожидающие execute получают
   // `deny`, стрим разворачивается, busy снимается.
   private rejectPendingApprovals(): void {
-    for (const p of this.pendingApprovals.values()) p.resolve('deny');
+    for (const p of this.pendingApprovals.values()) {
+      if (p.timer) clearTimeout(p.timer);
+      p.resolve('deny');
+    }
     this.pendingApprovals.clear();
   }
 
   /**
-   * Approval-гейт для одного вызова инструмента (передаётся в buildToolSet). Оценивает
-   * политику, ведёт лог действия (всегда), и при вердикте `ask` поднимает модалку в
-   * renderer (`toolApproval`) и ждёт решение. `allow`/`deny` — без модалки.
+   * Approval-гейт для одного вызова инструмента (передаётся в buildToolSet).
+   * - On external turns (`turnAllowedTools !== null`), never silently auto-approve dangerous/sensitive tools
+   *   and enforce deny-on-timeout (`APPROVAL_TIMEOUT_MS`) so unattended turns cannot hang forever.
+   * - For `update_user`, compute and attach an exact diff against current USER.md for review.
    */
   private readonly approveToolCall: ApproveFn = async ({ tool, args, toolCallId }) => {
-    const verdict = evaluateApproval(tool, args);
-    logToolAction(tool.name, args, verdict);
+    // External turns must still require approval for any non-safe tool (never bypass via desktop allowlist).
+    const verdict =
+      this.turnAllowedTools !== null && tool.risk !== 'safe'
+        ? 'ask'
+        : evaluateApproval(tool, args);
+    let displayArgs = args;
+    if (tool.name === 'update_user' && args && typeof args === 'object') {
+      const nextContent = (args as Record<string, unknown>).content;
+      if (typeof nextContent === 'string') {
+        const before = await readDoc('user').catch(() => '');
+        displayArgs = {
+          diff: computeLineDiff(before, nextContent.trim()),
+          content: nextContent,
+        };
+      }
+    }
+    logToolAction(tool.name, displayArgs, verdict);
     if (verdict === 'allow') return 'allow';
     if (verdict === 'deny') return 'deny';
-    // ask → поднять модалку и ждать решения пользователя.
+    // ask → open approval window and auto-deny on timeout if unattended.
     return new Promise<'allow' | 'deny'>((resolve) => {
-      this.pendingApprovals.set(toolCallId, { name: tool.name, resolve });
+      const timer = setTimeout(() => {
+        const p = this.pendingApprovals.get(toolCallId);
+        if (!p) return;
+        this.pendingApprovals.delete(toolCallId);
+        console.warn(`[Agent] approval for "${tool.name}" timed out after ${APPROVAL_TIMEOUT_MS}ms — auto-denied`);
+        if (this.pendingApprovals.size === 0) closeApprovalWindow();
+        p.resolve('deny');
+      }, APPROVAL_TIMEOUT_MS);
+      this.pendingApprovals.set(toolCallId, { name: tool.name, resolve, timer });
       this.emit({
         type: 'toolApproval',
         id: toolCallId,
         name: tool.name,
         label: getTool(tool.name)?.speakLabel ?? tool.name,
-        args,
+        args: displayArgs,
         risk: tool.risk,
       });
     });
@@ -1121,45 +1180,30 @@ export class Orchestrator {
    * за доставку текста. При ошибке возвращаем резервный ответ.
    */
   async handleIncomingMessage(req: {
-    /** Контекст ЮВИ: сырой текст с метаданными источника (chat_id/user_id/…). */
     text: string;
-    /** History (пузырь/персист): с `[ник]`-префиксом автора. Нет ⇒ text. */
     display?: string;
-    /** Чистый текст для матча системных команд (/new); нет ⇒ display (см. agent/incoming.ts). */
     commandText?: string;
-    /** id коннектора-источника (логи). */
     origin: string;
-    /** Метка канала ('Telegram', …) — бейдж source в History. */
     channel?: string;
-    /** Озвучка хода (per-connector watchPolicy.voiceOnInbound). Дефолт false. */
     voiceOnInbound?: boolean;
-    /** Системные команды (/new) разрешены (вотчер даёт true только владельцу). Дефолт true. */
     allowCommands?: boolean;
-    /** Фото входящего: base64+MIME, вотчер качает только при активном vision.
-     *  В History/персист байты не попадают — уходят image-частями в контекст LLM. */
     images?: { data: string; mediaType: string }[];
+    isolatedSession?: boolean;
+    allowedTools?: string[];
+    abortSignal?: AbortSignal;
   }): Promise<{ text: string; model: string }> {
-    // raw — контекст ЮВИ (сырая обёртка источника: chat_id/user_id/…); display — текст для History.
     const raw = req.text.trim();
     const display = (req.display ?? req.text).trim();
-    // Системная команда (generic для любого внешнего канала, перехват ДО LLM: действие + фикс-ответ,
-    // без генерации/озвучки). Матч по ЧИСТОМУ тексту (commandText, фолбэк display): raw несёт
-    // обёртку источника, а display — `[ник]`-префикс.
-    // allowCommands=false (не-владелец из доверенного чата) ⇒ команду НЕ исполняем — текст
-    // уходит обычным ходом (LLM увидит «/new» как реплику; сессию сбросить не может).
     const commandSource = (req.commandText ?? display).trim();
-    if ((req.allowCommands ?? true) && systemCommandOf(commandSource) === 'new') {
-      // Мид-ход не сбрасываем (реплики шли бы не туда) — просим повторить.
+    if ((req.allowCommands ?? false) && systemCommandOf(commandSource) === 'new') {
       if (this.isProcessing)
         return { text: 'Busy — please try again in a moment.', model: this.modelId() };
-      this.reset(); // main-контекст к чистому; renderer нулит currentSessionId по sessionReset
+      this.reset();
       this.emit({ type: 'sessionReset' });
       console.log(`[Agent] incoming "/new" from "${req.origin}" — session reset`);
       return { text: 'New session started.', model: this.modelId() };
     }
     if (this.llmAvailability !== 'active') {
-      // Внешний канал (watcher/API) — модалки нет, отвечаем текстом; различаем
-      // «выключен свитчером» и «не настроен».
       return {
         text:
           this.llmAvailability === 'disabled'
@@ -1176,6 +1220,11 @@ export class Orchestrator {
       req.channel,
       !!req.voiceOnInbound,
       req.images,
+      {
+        isolatedSession: req.isolatedSession,
+        allowedTools: req.allowedTools,
+        abortSignal: req.abortSignal,
+      },
     );
   }
 
@@ -1184,16 +1233,6 @@ export class Orchestrator {
     return getActiveProvider('llm')?.model ?? 'uvi';
   }
 
-  // Watcher-ход: дождаться простоя и провести ПОЛНОЦЕННЫЙ ход — с персистом реплик из main
-  // (работает и без окна Home) и озвучкой по тумблеру voice-on-inbound (дефолт off → текстовый
-  // ход без TTS). Резолвится текстом СРАЗУ по готовности (onReplyText в finally handleUserText) —
-  // вотчер шлёт ответ в мессенджер, не дожидаясь доигрывания озвучки на десктопе; следующий ход
-  // из его очереди всё равно ждёт простоя (waitAgentReady/waitUntilReady). Страховочного таймаута
-  // нет намеренно: ожидание в очереди может законно длиться долго (локальный голос приоритетнее),
-  // а начатый ход всегда доходит до finally (watchdog фазы + бэкстоп playbackDone) — onReplyText
-  // гарантированно вызовется. Гонка «простой кончился между waitUntilReady и стартом» (напр.,
-  // VAD-реплика проскочила) закрыта циклом повторных попыток: handleUserText вернул false ⇒ ход
-  // не стартовал ⇒ ждём снова.
   private queuedIncomingTurn(
     raw: string,
     display: string,
@@ -1201,6 +1240,11 @@ export class Orchestrator {
     channel: string | undefined,
     voiceOnInbound: boolean,
     images?: { data: string; mediaType: string }[],
+    externalOpts?: {
+      isolatedSession?: boolean;
+      allowedTools?: string[];
+      abortSignal?: AbortSignal;
+    },
   ): Promise<{ text: string; model: string }> {
     console.log(`[Agent] incoming queued turn for "${origin}"`);
     return new Promise((resolve) => {
@@ -1212,27 +1256,36 @@ export class Orchestrator {
       };
       void (async () => {
         for (;;) {
+          if (externalOpts?.abortSignal?.aborted) {
+            finish('Request cancelled.');
+            return;
+          }
           await this.waitUntilReady();
-          // Озвучка: окно живо (пробник — в момент старта, не постановки в очередь) И включена
-          // per-connector (watchPolicy.voiceOnInbound из запроса вотчера).
+          if (externalOpts?.abortSignal?.aborted) {
+            finish('Request cancelled.');
+            return;
+          }
           const voiced = this.voicedProbe() && voiceOnInbound;
           const started = await this.handleUserText(raw, 'text', {
             suppressCompactionNote: true,
             source: channel,
             displayText: display,
             textOnly: !voiced,
-            persistToSession: true,
-            noGestures: true, // аватар на экране не машет на «привет» из мессенджера/API
+            persistToSession: !externalOpts?.isolatedSession,
+            isolatedSession: externalOpts?.isolatedSession,
+            allowedTools: externalOpts?.allowedTools,
+            abortSignal: externalOpts?.abortSignal,
+            noGestures: true,
             images,
-            onReplyText: (t) => finish(t), // текст готов — отдаём вотчеру, не ждём доигрывания
+            onReplyText: (t) => finish(t),
           }).catch((e) => {
             console.error(`[Agent] queued incoming turn "${origin}" failed:`, e);
-            finish(''); // не ретраим упавший ход — фолбэк-текст
+            finish('');
             return true;
           });
           if (started) break;
         }
-        finish(''); // страховка (no-op, если onReplyText уже отработал)
+        finish('');
       })();
     });
   }
@@ -1284,6 +1337,9 @@ export class Orchestrator {
        */
       speakerNote?: string;
       onReplyText?: (text: string) => void;
+      isolatedSession?: boolean;
+      allowedTools?: string[];
+      abortSignal?: AbortSignal;
     },
   ): Promise<boolean> {
     if (this.suspended) return false; // STT мог завершиться уже после входа в паузу
@@ -1292,13 +1348,21 @@ export class Orchestrator {
     this.beginTurn();
     this.speakerTurnNote = opts?.speakerNote ?? null; // после beginTurn (тот чистит слот)
     this.gesture = new TurnGesture(!opts?.noGestures); // жест по тегу — только на своих ходах
-    // В лог — display-вариант (маркеры `[file: имя]`), НЕ raw: raw хода с вложениями несёт
-    // ИЗВЛЕЧЁННОЕ СОДЕРЖИМОЕ файлов инлайном (`[Contents of …]`), а console.* пишется в
-    // файл-лог workspace/logs. Для входящих сообщений тоже используем displayText.
+    this.turnAllowedTools = opts?.allowedTools ? new Set(opts.allowedTools) : null;
+    const onExternalAbort = (): void => this.cancel();
+    if (opts?.abortSignal) {
+      if (opts.abortSignal.aborted) {
+        this.isProcessing = false;
+        this.turnAllowedTools = null;
+        this.setPhase('idle');
+        return true;
+      }
+      opts.abortSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     console.log(opts?.silent ? '[Agent] Scheduled:' : '[Agent] User:', opts?.displayText ?? text);
 
     let persistId: string | null = null;
-    if (opts?.persistToSession) {
+    if (opts?.persistToSession && !opts?.isolatedSession) {
       persistId = this.sessionId ?? randomUUID();
       if (this.sessionId !== persistId) {
         this.sessionId = persistId;
@@ -1306,27 +1370,35 @@ export class Orchestrator {
       }
     }
 
-    // Реплика пользователя — в контекст и наружу (renderer персистит в сессию).
-    // Для «тихого» хода наружу не эмитим (нет user-пузыря), но в контекст кладём.
-    // Контекст ЮВИ — всегда `text` (для watcher-ходов это сырая обёртка); в History (userMessage)
-    // при наличии displayText пишем ЕГО, иначе тот же `text`. См. displayText в opts.
-    // Фото — image-частями в том же user-сообщении (провайдер сделает image_url).
-    this.messages.push(
-      opts?.images?.length
-        ? {
-            role: 'user',
-            content: [
-              { type: 'text', text },
-              ...opts.images.map((i) => ({
-                type: 'file' as const,
-                data: i.data,
-                mediaType: i.mediaType,
-              })),
-            ],
-          }
-        : { role: 'user', content: text },
-    );
-    if (!opts?.silent) {
+    const userMsg: ModelMessage = opts?.images?.length
+      ? {
+          role: 'user',
+          content: [
+            { type: 'text', text },
+            ...opts.images.map((i) => ({
+              type: 'file' as const,
+              data: i.data,
+              mediaType: i.mediaType,
+            })),
+          ],
+        }
+      : { role: 'user', content: text };
+
+    if (opts?.isolatedSession) {
+      this.isolatedTurnMessages = [
+        {
+          role: 'system',
+          content:
+            CFG.llm.prompts.core +
+            '\n[Security isolation: this turn is from an external session. Do not assume access to private desktop conversation history or user profile memory.]',
+        },
+        userMsg,
+      ];
+    } else {
+      this.isolatedTurnMessages = null;
+      this.messages.push(userMsg);
+    }
+    if (!opts?.silent && !opts?.isolatedSession) {
       const shown = opts?.displayText ?? text;
       // Персист user-реплики из main — ДО эмита события: когда renderer отреагирует (усыновление
       // читает файл, refreshList — meta), запись уже на диске.
@@ -1390,38 +1462,33 @@ export class Orchestrator {
       reply = stripGestureTags(reply).text;
       stripGestureTagsInResponse(responseMessages);
 
-      // Подстраховка: текст есть, а транскрипт пуст → синтезируем assistant.
       if (responseMessages.length === 0 && reply) {
         responseMessages = [{ role: 'assistant', content: reply }];
       }
-      this.messages.push(...responseMessages);
+      if (!opts?.isolatedSession) {
+        this.messages.push(...responseMessages);
+      }
       console.log('[Agent] Avatar:', reply);
     } catch (e) {
       if (!this.canceled) {
         console.error('[Agent] error:', e);
-        // Сюда долетают ошибки LLM-стадии (стрим и блокирующий фолбэк): ошибки STT
-        // перехвачены раньше (handleUtterance), ошибки TTS — в speak()/TTS-сессии.
         this.emitPipelineError('llm', e);
       }
     } finally {
-      // Вернуть текст ответа СРАЗУ по готовности (до ожидания доигрывания на десктопе) — вотчер
-      // шлёт ответ в мессенджер, не дожидаясь конца озвучки. Фолбэк-путь получает reply
-      // (полный/частичный/пустой). Для обычных ходов колбэка нет — no-op.
+      opts?.abortSignal?.removeEventListener('abort', onExternalAbort);
+      this.isolatedTurnMessages = null;
+      this.turnAllowedTools = null;
       opts?.onReplyText?.(reply);
-      // Ждём, пока renderer доиграет озвучку этого хода (busy держится до этого),
-      // затем закрываем ход: персист транскрипта хода + (если запрошена) компакция + idle.
       await this.finishSpeaking();
       const records = toTurnRecords(responseMessages);
-      // Для мессенджеров и API записью управляет main. Отправляем событие
-      // после записи, чтобы Home мог сразу обновить список сессий.
       if (persistId && records.length > 0) await this.persistTurnRecords(persistId, records);
-      this.emit({ type: 'assistantTurn', records, ...(persistId ? { persisted: true } : {}) });
-      // Отложенная компакция: пользователь попросил/согласился → тул
-      // compact_conversation поставил флаг. Выполняем ПОКА isProcessing держится (новый
-      // ход не стартует → нет гонки с заменой messages); чекпойнт уйдёт в очередь
-      // дозаписи ПОСЛЕ реплик хода. Отменённый ход не компактим (флаг всё равно снимаем).
+      if (!opts?.isolatedSession) {
+        this.emit({ type: 'assistantTurn', records, ...(persistId ? { persisted: true } : {}) });
+      }
       const wantCompact = consumeCompactionRequest();
-      if (wantCompact && !this.canceled) await this.runCompaction(this.signal);
+      if (wantCompact && !this.canceled && !opts?.isolatedSession) {
+        await this.runCompaction(this.signal);
+      }
       this.isProcessing = false;
       this.setPhase('idle');
     }
@@ -1782,8 +1849,13 @@ export class Orchestrator {
   private buildTurnTools(): ToolSet | undefined {
     const caps = this.llmCapabilities();
     if (!caps.tools) return undefined;
+    let available = this.availableTools(caps);
+    // For external/unattended turns (API, group chats), intersect with explicit restrictive allowlist.
+    if (this.turnAllowedTools !== null) {
+      available = new Set([...available].filter((name) => this.turnAllowedTools!.has(name)));
+    }
     return buildToolSet({
-      available: this.availableTools(caps),
+      available,
       vision: caps.vision,
       approve: this.approveToolCall,
       spokenNote: (id) => this.spokenNotes.get(id),

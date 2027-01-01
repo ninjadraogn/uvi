@@ -34,6 +34,7 @@ import {
 } from '../companion-position';
 import { bindWindowSeat, seatWindowId } from '../seat/bind';
 import { getMainWindow } from '../window';
+import { hardenWebContents, SECURE_WEB_PREFERENCES } from '../security/electron-hardening';
 import type { CompanionFrameSize } from '../../preload/api/companion';
 import { buildTrayMenuTemplate, refreshTrayMenu, setTrayClickThroughControl } from '../tray';
 import type { SpeechPosition } from '../../preload/speech-audio';
@@ -447,8 +448,8 @@ function createCompanionWindow(frame: CompanionFrameSize): BrowserWindow {
     backgroundColor: '#00000000',
     show: false,
     webPreferences: {
+      ...SECURE_WEB_PREFERENCES,
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
       // Компаньон «живёт» на рабочем столе и должен анимироваться, даже когда
       // фокус в другом приложении — иначе Chromium троттлит rAF/таймеры неактивного
       // окна и аватар начинает фризить. (Троттлинг самого движка по фокусу тоже
@@ -456,6 +457,8 @@ function createCompanionWindow(frame: CompanionFrameSize): BrowserWindow {
       backgroundThrottling: false,
     },
   });
+
+  hardenWebContents(win, { allowExternalLinks: false });
 
   // Windows: окно создано ресайзабельным (см. resizableAtCreate выше) — выключенную
   // настройку применяем до показа окна.

@@ -18,6 +18,13 @@ import { join } from 'node:path';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { getBundledResourcesDir, getMcpStdioDir } from '../paths';
+import { getAgentFsRoots } from '../agent/fs-access';
+import { buildScrubbedEnv } from '../security/env';
+import {
+  isExactSemverVersion,
+  validateTarballLocation,
+  verifyTarballIntegrity,
+} from '../security/mcp-integrity';
 import { hasAnimationPack } from './animation-packs';
 import type { McpConnectionTarget } from './config';
 
@@ -107,13 +114,11 @@ export function resolveEntry(pkgDir: string, pkg: string): string {
 }
 
 /**
- * Унаследовать окружение родителя (PATH/HOME и пр. нужны некоторым серверам), отбросив
- * undefined-значения (process.env допускает их, а транспорту нужен Record<string,string>).
+ * Construct a minimal scrubbed environment for stdio MCP child processes.
+ * Never leaks host process.env secrets (API keys, cloud creds, tokens).
  */
 function baseEnv(): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined) out[k] = v;
-  return out;
+  return buildScrubbedEnv();
 }
 
 /**
@@ -156,28 +161,37 @@ export async function readTarballManifest(
 /** Имя файла-штампа установленного локального тарбола (в корне install-dir, рядом с node_modules). */
 const TARBALL_STAMP = '.tarball-stamp.json';
 
-/** Штамп: отпечаток файла тарбола на момент reify. */
+/** Штамп: отпечаток файла тарбола на момент reify (включая SHA-256). */
 interface TarballStamp {
   path: string;
   mtimeMs: number;
   size: number;
+  sha256: string;
+}
+
+function forbiddenTarballDirs(): string[] {
+  const dirs = [...getAgentFsRoots()];
+  try {
+    const dl = app.getPath('downloads');
+    if (dl) dirs.push(dl);
+  } catch {
+    // ignore if unavailable
+  }
+  return dirs;
 }
 
 /**
- * Установка/обновление из ЛОКАЛЬНОГО тарбола `npm pack` (custom). Пином версии тут
- * управлять нельзя — разработчик пересобирает тарбол, НЕ меняя версию, поэтому признак «надо
- * переустановить» — отпечаток файла (mtime+size), сохранённый штампом в install-dir. Поведение:
- *  - файла нет, пакет установлен → работаем на установленном (fail-soft, симметрично офлайн-апдейту
- *    remote-пресета: источник недоступен ≠ ломать рабочий сервер);
- *  - файла нет, пакета нет → понятная ошибка (уйдёт в статус коннектора);
- *  - reify упал при ПЕРЕустановке → пробрасываем (в отличие от remote-пресета: там пин двигает
- *    релиз приложения без участия пользователя, здесь тарбол заменил сам разработчик — молча
- *    остаться на старом коде значит «мои правки не применяются»).
+ * Local `.tgz` installation with strict security gates:
+ * 1. Rejects tarballs inside Downloads or any allowed File Access folder.
+ * 2. Verifies SHA-256 against the user-approved hash (`approvedSha256` or existing stamp);
+ *    if the file changed on disk, BLOCKS auto-reinstall until the user explicitly approves
+ *    the new hash.
  */
 async function ensureInstalledFromTarball(
   pkg: string,
   tarball: string,
   dir: string,
+  approvedSha256?: string,
 ): Promise<void> {
   const pkgPjPath = join(dir, 'node_modules', pkg, 'package.json');
   const installed = existsSync(pkgPjPath);
@@ -193,21 +207,32 @@ async function ensureInstalledFromTarball(
     }
     throw new Error(`Local tarball not found: ${tarball}`);
   }
+
+  const locCheck = await validateTarballLocation(tarball, forbiddenTarballDirs());
+  if (!locCheck.ok) {
+    throw new Error(locCheck.error);
+  }
+
   const stampPath = join(dir, TARBALL_STAMP);
+  let existingStamp: TarballStamp | null = null;
   if (installed) {
     try {
-      const s = JSON.parse(readFileSync(stampPath, 'utf8')) as TarballStamp;
-      if (s.path === tarball && s.mtimeMs === stat.mtimeMs && s.size === stat.size) return;
+      existingStamp = JSON.parse(readFileSync(stampPath, 'utf8')) as TarballStamp;
     } catch {
-      // штампа нет / битый → считаем «тарбол изменился», переустановим
+      existingStamp = null;
     }
-    console.log(`[MCP] stdio "${pkg}": local tarball changed — reinstalling`);
   }
-  await reify(`file:${tarball}`, dir);
+
+  // Enforce SHA-256 lock against either the explicitly approved hash or the previously installed stamp.
+  const expectedSha256 = approvedSha256 ?? existingStamp?.sha256;
+  const { sha256 } = await verifyTarballIntegrity(locCheck.realPath, expectedSha256);
+
+  if (installed && existingStamp && existingStamp.sha256 === sha256) {
+    return;
+  }
+
+  await reify(`file:${locCheck.realPath}`, dir);
   if (!existsSync(pkgPjPath)) {
-    // Разработчик переименовал пакет в тарболе ПОСЛЕ выбора файла: установка легла под новым
-    // именем, а резолв entry/кеша идёт по сохранённому — просим перевыбрать файл (граница IPC
-    // перечитает манифест и обновит имя).
     throw new Error(
       `The tarball package name no longer matches "${pkg}" — re-select the .tgz file in the connector settings`,
     );
@@ -215,48 +240,42 @@ async function ensureInstalledFromTarball(
   await writeFile(
     stampPath,
     JSON.stringify({
-      path: tarball,
+      path: locCheck.realPath,
       mtimeMs: stat.mtimeMs,
       size: stat.size,
+      sha256,
     } satisfies TarballStamp),
     'utf8',
   );
 }
 
-/**
- * Обеспечить установку пакета НУЖНОЙ версии в `dir` (custom + remote-пресет; bundled сюда не заходит):
- *  - не стоит вовсе → ставим (первый Connect, нужна сеть);
- *  - стоит, пина версии НЕТ (custom без версии) → переиспользуем как есть — у custom install-once,
- *    авто-апдейта нет (осознанно: чужой сервер не форсим, обновление = удалить+добавить заново);
- *  - стоит, версия СОВПАДАЕТ с пином → переиспользуем;
- *  - стоит, версия РАЗОШЛАСЬ с пином (в новом релизе приложения подняли/откатили remote-пресет) →
- *    обновляем на месте (`reify` с новым спеком). **Fail-soft:** рабочую установку заранее НЕ сносим —
- *    если reify упадёт (офлайн/пакет пропал из реестра), сервер остаётся на прежней версии и обновится
- *    при следующем Connect с сетью (status не роняем в error из-за неудачного апдейта). Пин —
- *    ТОЧНАЯ версия (PresetCatalogEntry.packageVersion), поэтому сверка строгим равенством (без semver-
- *    диапазонов — диапазон «уже удовлетворяет» никогда бы не обновился).
- */
 async function ensureInstalled(
   pkg: string,
   version: string | undefined,
   dir: string,
   tarball?: string,
+  tarballSha256?: string,
+  requireExactVersion?: boolean,
 ): Promise<void> {
-  // Локальный тарбол — своя ветка: вместо version-aware сверки — штамп файла.
-  if (tarball) return ensureInstalledFromTarball(pkg, tarball, dir);
+  if (tarball) return ensureInstalledFromTarball(pkg, tarball, dir, tarballSha256);
+  if (requireExactVersion && !isExactSemverVersion(version)) {
+    throw new Error(
+      `Custom npm stdio package "${pkg}" must specify an exact pinned version (e.g. 1.2.3).`,
+    );
+  }
   const pkgPjPath = join(dir, 'node_modules', pkg, 'package.json');
   if (!existsSync(pkgPjPath)) {
-    await reify(version ? `${pkg}@${version}` : pkg, dir); // первая установка
+    await reify(version ? `${pkg}@${version}` : pkg, dir);
     return;
   }
-  if (!version) return; // без пина любая установленная версия ок (custom install-once)
+  if (!version) return;
   let installed: string | undefined;
   try {
     installed = (JSON.parse(readFileSync(pkgPjPath, 'utf8')) as { version?: string }).version;
   } catch {
-    installed = undefined; // битый package.json → считаем «не та версия», переустановим
+    installed = undefined;
   }
-  if (installed === version) return; // нужная (точная) версия уже стоит
+  if (installed === version) return;
   console.log(
     `[MCP] stdio "${pkg}": pinned ${version}, installed ${installed ?? 'unknown'} — updating`,
   );
@@ -309,7 +328,14 @@ export async function resolveStdioSpawn(target: McpConnectionTarget): Promise<St
   }
   const root = packageRoot(target);
   if (!target.bundled) {
-    await ensureInstalled(target.package, target.packageVersion, root, target.packageTarball);
+    await ensureInstalled(
+      target.package,
+      target.packageVersion,
+      root,
+      target.packageTarball,
+      target.tarballSha256,
+      target.requireExactVersion,
+    );
   }
   const entry = resolveEntry(packageDir(root, target.package), target.package);
   // cwd — writable per-package каталог в workspace (НЕ корень проекта/`/`). У custom это и есть

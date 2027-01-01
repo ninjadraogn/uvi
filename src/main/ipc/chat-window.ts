@@ -1,9 +1,10 @@
-import { ipcMain, shell, BrowserWindow } from 'electron';
+import { ipcMain, BrowserWindow } from 'electron';
 import { join } from 'path';
 import { is } from '@electron-toolkit/utils';
 import { createThemedWindow } from './theme';
 import { getMainWindow } from '../window';
 import { setChatWindowThrottlingHold } from '../background-throttling';
+import { hardenWebContents, SECURE_WEB_PREFERENCES } from '../security/electron-hardening';
 
 // ============================================
 // CHAT WINDOW — отдельное окно текстового чата
@@ -45,18 +46,14 @@ function createChatWindow(): BrowserWindow {
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
+      ...SECURE_WEB_PREFERENCES,
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
     },
   });
 
   win.on('ready-to-show', () => win.show());
 
-  // Ссылки из markdown-ответов — в системный браузер (как у главного окна).
-  win.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url);
-    return { action: 'deny' };
-  });
+  hardenWebContents(win, { allowExternalLinks: true });
 
   const search = 'mode=chat';
   if (is.dev && process.env['ELECTRON_RENDERER_URL']) {

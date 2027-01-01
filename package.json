@@ -11,7 +11,7 @@
   "scripts": {
     "format": "prettier --write .",
     "lint": "eslint --cache .",
-    "test": "node --import jiti/register --test tests/speech.test.ts tests/animation.test.ts tests/models.test.ts",
+    "test": "node --import jiti/register --test tests/speech.test.ts tests/animation.test.ts tests/models.test.ts tests/security.test.ts",
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit",

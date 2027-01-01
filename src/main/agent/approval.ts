@@ -16,8 +16,8 @@ import type { AgentTool } from './tools/registry';
  */
 export type AgentApprovalPolicy = 'ask' | 'balanced' | 'autonomous';
 
-/** Дефолт — сбалансированный: безопасное авто, чувствительное/опасное под вопрос. */
-export const DEFAULT_APPROVAL_POLICY: AgentApprovalPolicy = 'balanced';
+/** Default approval policy: ask every time (safe-by-default for new profiles). */
+export const DEFAULT_APPROVAL_POLICY: AgentApprovalPolicy = 'ask';
 
 /** Вердикт гейта для одного вызова инструмента. */
 export type ApprovalVerdict = 'allow' | 'ask' | 'deny';

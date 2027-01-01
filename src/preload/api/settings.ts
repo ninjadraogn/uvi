@@ -75,6 +75,15 @@ export interface ApiServerStatus {
   error: string | null;
 }
 
+export interface ApiTokenScopes {
+  allowTools: boolean;
+  allowSendFile: boolean;
+  allowSaveAttachment: boolean;
+  allowResetSession: boolean;
+  allowVoice: boolean;
+  allowAttachments: boolean;
+}
+
 /** Настройки API-сервера + живой статус (зеркало ApiServerSettings в main). */
 export interface ApiServerSettings {
   enabled: boolean;
@@ -82,7 +91,17 @@ export interface ApiServerSettings {
   lan: boolean;
   /** Пусто, пока сервер ни разу не включали (токен рождается при первом включении). */
   token: string;
+  profileId: string;
+  webhookAllowlist: string[];
+  hasWebhookSecret: boolean;
+  scopes: ApiTokenScopes;
   status: ApiServerStatus;
+}
+
+export interface BackgroundPrivacySettings {
+  quitOnWindowClose: boolean;
+  muteMicOnTrayHide: boolean;
+  globalPttHotkey: string;
 }
 
 export interface AvatarAnimationSettings {
@@ -197,11 +216,19 @@ export const settingsApi = {
   getApiServer: () => ipcRenderer.invoke('settings:getApiServer') as Promise<ApiServerSettings>,
   // Частичное обновление; применяется к живому серверу (старт/стоп/рестарт),
   // резолвится полным снимком со статусом.
-  setApiServer: (patch: Partial<Pick<ApiServerSettings, 'enabled' | 'port' | 'lan'>>) =>
-    ipcRenderer.invoke('settings:setApiServer', patch) as Promise<ApiServerSettings>,
+  setApiServer: (
+    patch: Partial<
+      Pick<ApiServerSettings, 'enabled' | 'port' | 'lan' | 'profileId' | 'webhookAllowlist' | 'scopes'>
+    > & { webhookSecret?: string },
+  ) => ipcRenderer.invoke('settings:setApiServer', patch) as Promise<ApiServerSettings>,
   // Перевыпуск токена (старый умирает мгновенно, рестарт сервера не нужен).
   regenerateApiServerToken: () =>
     ipcRenderer.invoke('settings:regenerateApiServerToken') as Promise<ApiServerSettings>,
+
+  getBackgroundPrivacy: () =>
+    ipcRenderer.invoke('settings:getBackgroundPrivacy') as Promise<BackgroundPrivacySettings>,
+  setBackgroundPrivacy: (patch: Partial<BackgroundPrivacySettings>) =>
+    ipcRenderer.invoke('settings:setBackgroundPrivacy', patch) as Promise<BackgroundPrivacySettings>,
 };
 
 export type SettingsApi = typeof settingsApi;

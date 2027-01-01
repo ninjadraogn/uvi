@@ -8,6 +8,8 @@ import type { VoiceMode } from './settings';
 /** Команда из меню трея окну Home (зеркало TrayCommand в main/tray.ts). */
 export type TrayCommand =
   | { type: 'toggleMic' }
+  | { type: 'setMic'; enabled: boolean }
+  | { type: 'pttTrigger' }
   | { type: 'toggleMute' }
   | { type: 'setMode'; mode: VoiceMode };
 

@@ -135,11 +135,9 @@ export const DEFAULT_EXTRAS: ExtraValues = {
   // Современные модели обычно умеют function-calling — включено по умолчанию;
   // снимается, если провайдер инструментов не поддерживает (деградация в ответ).
   supportsTools: true,
-  // Современные модели в большинстве мультимодальны — в форме НОВОГО провайдера
-  // включено; снимается у текстовых моделей, иначе им предлагаются
-  // vision-инструменты (скриншот). Сохранённый провайдер без поля по-прежнему
-  // считается без зрения (extrasFromProvider ниже).
-  supportsVision: true,
+  // Vision defaults to OFF so screenshots/images are never auto-sent to external LLM
+  // providers unless the user explicitly opts in.
+  supportsVision: false,
 };
 
 /**

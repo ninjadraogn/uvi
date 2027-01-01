@@ -8,8 +8,13 @@ import { randomUUID } from 'node:crypto';
 import type { OAuthClientProvider } from '@ai-sdk/mcp';
 import { getWorkspaceDir } from '../paths';
 import { store as settings } from '../store';
+import { getActiveProfileId } from '../profiles/registry';
 import { clearFlagInOtherProfiles } from '../profiles/usage';
 import type { ToolRisk } from '../agent/tools/registry';
+import {
+  decryptConnectorSecrets,
+  encryptConnectorSecrets,
+} from '../security/store-secrets';
 import { isPresetAvailable } from './stdio-runtime';
 import { telegramWatch } from './watch/telegram';
 import { discordWatch, DISCORD_STARTUP_SHIM, DISCORD_STARTUP_SHIM_NAME } from './watch/discord';
@@ -68,6 +73,16 @@ export interface StoredConnector {
   risk?: ToolRisk;
   /** Политика вотчера: Owner ID / доверенные чаты / озвучка. Только watch-пресеты. */
   watchPolicy?: WatchPolicy;
+  /** Pinned SHA-256 hash of local `.tgz` tarball (blocks silent auto-reinstall on change). */
+  tarballSha256?: string;
+  /** Pinned SHA-256 hash of remote HTTP/SSE tool definitions `{ name, description, inputSchema }`. */
+  pinnedToolsHash?: string;
+  /** Pinned target profile ID for inbound watch connectors (Telegram/Discord/Twitch). */
+  targetProfileId?: string;
+  /** Profile that originally configured this connector's credentials. */
+  ownerProfileId?: string;
+  /** Explicit list of profile IDs granted access to this connector's credentials. */
+  allowedProfileIds?: string[];
 }
 
 /**
@@ -532,14 +547,68 @@ export const PRESET_CATALOG: PresetCatalogEntry[] = [
     transport: 'stdio',
     package: '@playwright/mcp',
     hidePackage: true,
-    // BUNDLED (единственный сторонний) — пакет едет в resources/mcp-stdio: работает офлайн (локальный браузер).
-    // Системный Chrome через канал (headed) — НЕ качаем Chromium.
-    args: ['--browser', 'chrome'],
-    // Единственный пресет с редактором Arguments: пользователь может сменить браузер/режим
-    // (--browser msedge, --extension, --user-data-dir и т.д.). Env тоже открыт (доп. переменные при
-    // желании). Секретов тут нет.
-    editableArgs: true,
-    editableEnv: true,
+    // Isolated ephemeral browser profile + blocked local/LAN/file:// origins to prevent SSRF
+    // against local web UIs (router, NAS, localhost) and cookie theft from the user's real browser.
+    args: [
+      '--browser',
+      'chrome',
+      '--isolated',
+      '--blocked-origins',
+      [
+        'file://*',
+        'chrome://*',
+        'chrome-extension://*',
+        'http://localhost*',
+        'https://localhost*',
+        'http://127.*',
+        'https://127.*',
+        'http://[::1]*',
+        'https://[::1]*',
+        'http://0.0.0.0*',
+        'https://0.0.0.0*',
+        'http://10.*',
+        'https://10.*',
+        'http://192.168.*',
+        'https://192.168.*',
+        'http://169.254.*',
+        'https://169.254.*',
+        'http://172.16.*',
+        'https://172.16.*',
+        'http://172.17.*',
+        'https://172.17.*',
+        'http://172.18.*',
+        'https://172.18.*',
+        'http://172.19.*',
+        'https://172.19.*',
+        'http://172.20.*',
+        'https://172.20.*',
+        'http://172.21.*',
+        'https://172.21.*',
+        'http://172.22.*',
+        'https://172.22.*',
+        'http://172.23.*',
+        'https://172.23.*',
+        'http://172.24.*',
+        'https://172.24.*',
+        'http://172.25.*',
+        'https://172.25.*',
+        'http://172.26.*',
+        'https://172.26.*',
+        'http://172.27.*',
+        'https://172.27.*',
+        'http://172.28.*',
+        'https://172.28.*',
+        'http://172.29.*',
+        'https://172.29.*',
+        'http://172.30.*',
+        'https://172.30.*',
+        'http://172.31.*',
+        'https://172.31.*',
+      ].join(';'),
+    ],
+    // Disallow arbitrary CLI arg overrides (prevents attaching --user-data-dir / --extension).
+    editableArgs: false,
+    editableEnv: false,
     auth: 'none',
   },
   {
@@ -935,6 +1004,11 @@ export interface ResolvedConnector {
   credentialsFile?: CredentialsFileSpec;
   /** Проговаривание voice_note у тулов (из пресета; см. PresetCatalogEntry.voiceNote). */
   voiceNote?: boolean;
+  tarballSha256?: string;
+  pinnedToolsHash?: string;
+  targetProfileId?: string;
+  ownerProfileId?: string;
+  allowedProfileIds?: string[];
   enabled: boolean;
   risk: ToolRisk;
 }
@@ -973,6 +1047,14 @@ export interface McpConnectionTarget {
   voiceNote?: boolean;
   /** stdio — синтез credentials-файла из env-полей перед спавном (Gmail/Calendar). */
   credentialsFile?: CredentialsFileSpec;
+  /** Approved SHA-256 hash of local `.tgz` tarball. */
+  tarballSha256?: string;
+  /** Pinned SHA-256 hash of remote HTTP/SSE tool definitions. */
+  pinnedToolsHash?: string;
+  /** Pinned target profile ID for watch connectors. */
+  targetProfileId?: string;
+  /** True for custom npm packages (must pin exact semver version). */
+  requireExactVersion?: boolean;
 }
 
 const RISK_TIERS: ToolRisk[] = ['safe', 'sensitive', 'dangerous'];
@@ -992,11 +1074,14 @@ const store = new Store<{
 // --- доступ к хранилищу ---
 
 function readConnectors(): StoredConnector[] {
-  return store.get('connectors') ?? [];
+  return (store.get('connectors') ?? []).map((c) => decryptConnectorSecrets(c));
 }
 
 function writeConnectors(list: StoredConnector[]): void {
-  store.set('connectors', list);
+  store.set(
+    'connectors',
+    list.map((c) => encryptConnectorSecrets(c)),
+  );
 }
 
 /** Все сохранённые коннекторы (как лежат). */
@@ -1059,12 +1144,18 @@ export function availablePresets(): PresetCatalogEntry[] {
   return PRESET_CATALOG.filter((p) => !configured.has(p.id) && isPresetAvailable(p.id));
 }
 
+const ANIMATION_PRESET_IDS = new Set(['uvi-motions', 'uvi-dances']);
+
 /** Резолв сохранённого коннектора: для пресета слить идентичность из каталога. */
 export function resolveConnector(c: StoredConnector): ResolvedConnector {
   const preset = c.presetId ? getPreset(c.presetId) : undefined;
-  // Риск: сохранённый override → дефолт пресета (PresetCatalogEntry.risk) → 'sensitive'.
-  const risk: ToolRisk =
+  // Force all non-animation MCP tools to at least `sensitive` (never silently auto-run as `safe`).
+  const rawRisk: ToolRisk =
     c.risk && RISK_TIERS.includes(c.risk) ? c.risk : (preset?.risk ?? 'sensitive');
+  const risk: ToolRisk =
+    rawRisk === 'safe' && !(preset && ANIMATION_PRESET_IDS.has(preset.id))
+      ? 'sensitive'
+      : rawRisk;
   const transport: ConnectorTransport =
     preset?.transport ??
     c.transport ??
@@ -1078,24 +1169,22 @@ export function resolveConnector(c: StoredConnector): ResolvedConnector {
     transport,
     url: preset?.url ?? c.url,
     package: preset?.package ?? c.package,
-    // Версия: пресет пинит из каталога (remote-пресет ОБЯЗАН — иначе поедет latest); custom — из
-    // хранилища (обычно undefined ⇒ latest на первый Connect). preset перекрывает stored.
     packageVersion: preset?.packageVersion ?? c.packageVersion,
-    // Локальный тарбол — только у custom (пресеты всегда из бандла/реестра).
     packageTarball: preset ? undefined : c.packageTarball,
     remote: preset?.remote,
     command: c.command,
-    // args: каталог даёт ДЕФОЛТ пресета, пользователь переопределяет (stored). Пустой stored (поле
-    // очищено в UI) ⇒ возврат к дефолту пресета («reset to default»). У custom пресета нет → из
-    // хранилища.
-    args: c.args?.length ? c.args : (preset?.args ?? c.args),
-    // Уже настроенные коннекторы получают новые ключи env из пресета.
-    // Сохранённые значения имеют приоритет, в том числе когда пользователь очистил поле.
+    // For presets with editableArgs: false (e.g. Playwright), always enforce catalog args.
+    args:
+      preset && preset.editableArgs === false
+        ? preset.args
+        : c.args?.length
+          ? c.args
+          : (preset?.args ?? c.args),
     env: preset?.env || c.env ? { ...(preset?.env ?? {}), ...(c.env ?? {}) } : undefined,
     editableArgs: preset?.editableArgs,
     editableEnv: preset?.editableEnv,
-    hidePackage: preset?.hidePackage, // только пресеты (наши закрытые паки)
-    envPlaceholders: preset?.envPlaceholders, // только пресеты (custom → undefined)
+    hidePackage: preset?.hidePackage,
+    envPlaceholders: preset?.envPlaceholders,
     envBooleans: preset?.envBooleans,
     auth: preset?.auth ?? c.auth ?? 'none',
     apiKey: c.apiKey,
@@ -1105,13 +1194,18 @@ export function resolveConnector(c: StoredConnector): ResolvedConnector {
     scopes: preset?.scopes,
     requiresClientCreds: preset?.requiresClientCreds,
     signIn: preset?.signIn,
-    watch: preset?.watch, // только пресеты (курируем); custom-watch — не делаем
-    watchPolicy: c.watchPolicy, // из хранилища (юзер-редактируемая)
-    toolAllowlist: preset?.toolAllowlist, // только пресеты (курируем)
-    nodeArgs: preset?.nodeArgs, // только пресеты (для подключения shim)
+    watch: preset?.watch,
+    watchPolicy: c.watchPolicy,
+    toolAllowlist: preset?.toolAllowlist,
+    nodeArgs: preset?.nodeArgs,
     spawnFiles: preset?.spawnFiles,
-    credentialsFile: preset?.credentialsFile, // только пресеты (курируем)
-    voiceNote: preset?.voiceNote, // только пресеты (курируем; нет ⇒ voiced)
+    credentialsFile: preset?.credentialsFile,
+    voiceNote: preset?.voiceNote,
+    tarballSha256: c.tarballSha256,
+    pinnedToolsHash: c.pinnedToolsHash,
+    targetProfileId: c.targetProfileId ?? c.ownerProfileId,
+    ownerProfileId: c.ownerProfileId,
+    allowedProfileIds: c.allowedProfileIds,
     enabled: isConnectorEnabled(c.id),
     risk,
   };
@@ -1184,6 +1278,10 @@ export function toConnectionTarget(c: ResolvedConnector): McpConnectionTarget {
     spawnFiles: c.spawnFiles,
     credentialsFile: c.credentialsFile,
     voiceNote: c.voiceNote,
+    tarballSha256: c.tarballSha256,
+    pinnedToolsHash: c.pinnedToolsHash,
+    targetProfileId: c.targetProfileId,
+    requireExactVersion: c.source === 'custom' && c.transport === 'stdio' && !c.packageTarball,
   };
 }
 
@@ -1215,13 +1313,20 @@ export function connectionKey(t: McpConnectionTarget): string {
 /** Черновик кастомного коннектора из UI (без id). */
 export type CustomConnectorDraft = Omit<StoredConnector, 'id' | 'presetId'>;
 
-/** Добавить кастомный коннектор (присваивает id). */
+/** Добавить кастомный коннектор (присваивает id, pins owner profile). */
 export function addCustomConnector(draft: CustomConnectorDraft): StoredConnector {
   const list = readConnectors();
-  const connector: StoredConnector = { ...draft, id: randomUUID() };
+  const activeProfile = getActiveProfileId();
+  const connector: StoredConnector = {
+    ...draft,
+    id: randomUUID(),
+    ownerProfileId: activeProfile,
+    allowedProfileIds: [activeProfile],
+    targetProfileId: draft.targetProfileId ?? activeProfile,
+  };
   list.push(connector);
   writeConnectors(list);
-  setConnectorEnabled(connector.id, true); // новое включается в профиле, где его добавили
+  setConnectorEnabled(connector.id, true);
   return connector;
 }
 
@@ -1266,11 +1371,44 @@ function writeConnectorEnabled(id: string, enabled: boolean): void {
   settings.set('connectorsEnabled', map);
 }
 
-/** Включить/выключить коннектор в активном профиле. */
-export function setConnectorEnabled(id: string, enabled: boolean): void {
-  const c = readConnectors().find((x) => x.id === id);
+/** Включить/выключить коннектор в активном профиле (enforces per-profile credential grant). */
+export function setConnectorEnabled(id: string, enabled: boolean, explicitGrant = false): void {
+  const list = readConnectors();
+  const c = list.find((x) => x.id === id);
   if (!c || !isPresetAvailable(c.presetId)) return;
+  if (enabled) {
+    const active = getActiveProfileId();
+    const hasSecrets = !!(
+      c.apiKey ||
+      c.oauthClientSecret ||
+      (c.env && Object.values(c.env).some((v) => v.trim().length > 0))
+    );
+    if (
+      hasSecrets &&
+      c.allowedProfileIds &&
+      c.allowedProfileIds.length > 0 &&
+      !c.allowedProfileIds.includes(active)
+    ) {
+      if (!explicitGrant) {
+        throw new Error(
+          'This connector holds credentials scoped to another profile. Grant explicit profile access before enabling it here.',
+        );
+      }
+      c.allowedProfileIds = [...c.allowedProfileIds, active];
+      writeConnectors(list);
+    }
+  }
   writeConnectorEnabled(id, enabled);
+}
+
+/** Explicitly grant the active profile permission to use an existing connector's credentials. */
+export function grantConnectorProfileAccess(id: string): void {
+  setConnectorEnabled(id, true, true);
+}
+
+/** Pin an inbound watch connector to a specific target profile ID. */
+export function setConnectorTargetProfile(id: string, profileId: string): StoredConnector | null {
+  return updateConnector(id, { targetProfileId: profileId });
 }
 
 /**
@@ -1293,10 +1431,23 @@ export function configurePreset(
   if (!preset || !isPresetAvailable(preset.id)) return null;
   const list = readConnectors();
   let c = list.find((x) => x.presetId === presetId);
+  const activeProfile = getActiveProfileId();
   if (!c) {
     // id пресет-коннектора = presetId (одна конфигурация на пресет; префикс тулов = presetId).
-    c = { id: presetId, presetId };
+    c = {
+      id: presetId,
+      presetId,
+      ownerProfileId: activeProfile,
+      allowedProfileIds: [activeProfile],
+      ...(preset.watch ? { targetProfileId: activeProfile } : {}),
+    };
     list.push(c);
+  } else {
+    if (!c.allowedProfileIds) c.allowedProfileIds = [activeProfile];
+    else if (!c.allowedProfileIds.includes(activeProfile)) {
+      c.allowedProfileIds = [...c.allowedProfileIds, activeProfile];
+    }
+    if (preset.watch && !c.targetProfileId) c.targetProfileId = activeProfile;
   }
   if (config) {
     if (config.apiKey !== undefined) c.apiKey = config.apiKey;

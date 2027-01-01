@@ -31,7 +31,7 @@
     "errors": {
       "unauthorized": "The provider rejected this API key. Double-check it and try again.",
       "unreachable": "Couldn’t reach the provider. Check your internet connection and try again.",
-      "restricted": "This key is restricted and has no access to the features the assistant needs. In ElevenLabs, create a key with “Restrict Key” turned off."
+      "restricted": "This key is missing required permissions. In ElevenLabs, keep “Restrict Key” enabled and grant only Speech-to-Text, Text-to-Speech, and Voices (Read) permissions."
     },
     "steps": {
       "voice": "Voice",
@@ -50,7 +50,7 @@
       "intro": "ElevenLabs powers both hearing (speech recognition, {{sttModel}}) and voice ({{ttsModel}}). The language model is connected separately, in the next step. You can start for free: ElevenLabs and some language model providers offer free usage.",
       "noAccount": "No account yet?",
       "createKey": "Create a key at elevenlabs.io",
-      "restrictHint": "When creating the key, turn off the “Restrict Key” toggle: otherwise the key won't have access to speech recognition and synthesis.",
+      "restrictHint": "When creating the key, keep “Restrict Key” enabled and grant least-privilege permissions: Speech-to-Text, Text-to-Speech, and Voices (Read) only.",
       "keyLabel": "ElevenLabs API key"
     },
     "or": {

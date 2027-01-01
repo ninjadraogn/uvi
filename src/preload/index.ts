@@ -1,5 +1,4 @@
 import { contextBridge } from 'electron';
-import { electronAPI } from '@electron-toolkit/preload';
 import { themeApi } from './api/theme';
 import { avatarApi } from './api/avatar';
 import { avatarsApi } from './api/avatars';
@@ -34,6 +33,13 @@ import { profilesApi } from './api/profiles';
 
 const api = {}; // зарезервированный неймспейс под кастомные API (пока пуст)
 
+// Narrow platform-only surface (no raw ipcRenderer / webFrame exposure).
+const safeElectronPlatform = Object.freeze({
+  process: Object.freeze({
+    platform: process.platform,
+  }),
+});
+
 // Имя глобала на window → объект API. Имена в стиле `electron<Feature>`.
 const WINDOW_APIS = {
   electronTheme: themeApi,
@@ -64,21 +70,17 @@ const WINDOW_APIS = {
   electronProfiles: profilesApi,
 } as const;
 
-// Экспонируем Electron-API renderer'у только при включённой context isolation;
-// иначе (изоляция выключена) кладём минимум прямо в window.
-if (process.contextIsolated) {
-  try {
-    contextBridge.exposeInMainWorld('electron', electronAPI);
-    contextBridge.exposeInMainWorld('api', api);
-    for (const [name, value] of Object.entries(WINDOW_APIS)) {
-      contextBridge.exposeInMainWorld(name, value);
-    }
-  } catch (error) {
-    console.error(error);
+// Expose ONLY narrow domain APIs via contextBridge when context isolation is active.
+// Never expose generic ipcRenderer.invoke/send or fall back to direct window mutation.
+if (!process.contextIsolated) {
+  throw new Error('Preload requires contextIsolation: true');
+}
+try {
+  contextBridge.exposeInMainWorld('electron', safeElectronPlatform);
+  contextBridge.exposeInMainWorld('api', api);
+  for (const [name, value] of Object.entries(WINDOW_APIS)) {
+    contextBridge.exposeInMainWorld(name, value);
   }
-} else {
-  // @ts-ignore (define in dts)
-  window.electron = electronAPI;
-  // @ts-ignore (define in dts)
-  window.api = api;
+} catch (error) {
+  console.error(error);
 }

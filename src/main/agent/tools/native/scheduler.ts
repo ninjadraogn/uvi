@@ -283,7 +283,7 @@ export const scheduleTaskTool = defineTool({
         'Recurring monthly: day of month 1–31 (clamped to the month length). Defaults to 1.',
       ),
   }),
-  risk: 'safe',
+  risk: 'dangerous',
   speakLabel: 'Scheduling a task',
   execute: async ({
     title,

@@ -208,7 +208,12 @@ export class AgentClient {
     // повод отрепортить заново (initUiLanguage на старте тоже её вызывает).
     this.offTrayCommand = window.electronTray.onCommand((command) => {
       if (command.type === 'toggleMic') void this.toggleMic();
-      else if (command.type === 'toggleMute') this.setMuted(!this.muted);
+      else if (command.type === 'setMic') {
+        if (!command.enabled && this.voice.enabled) void this.toggleMic();
+        else if (command.enabled && !this.voice.enabled) void this.toggleMic();
+      } else if (command.type === 'pttTrigger') {
+        void this.captureOnce();
+      } else if (command.type === 'toggleMute') this.setMuted(!this.muted);
       else void this.setMicMode(command.mode);
     });
     this.offTrayLabels = onTrayLabelsChanged(() => this.reportTrayState());

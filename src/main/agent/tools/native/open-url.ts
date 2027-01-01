@@ -7,6 +7,7 @@
 import { shell } from 'electron';
 import { z } from 'zod';
 import { defineTool } from '../registry';
+import { validateExternalUrl } from '../../../security/url';
 
 export const openUrlTool = defineTool({
   name: 'open_url',
@@ -15,21 +16,14 @@ export const openUrlTool = defineTool({
   inputSchema: z.object({
     url: z.string().url().describe('Absolute URL to open, including the https:// scheme.'),
   }),
-  risk: 'safe',
+  risk: 'sensitive',
   speakLabel: 'Opening the link',
   execute: async ({ url }) => {
-    // Допускаем только web-схемы — shell.openExternal умеет и mailto:/file:, но
-    // здесь сознательно ограничиваемся http(s) (остальное — отдельные инструменты).
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      return { ok: false, error: 'Invalid URL' };
+    const check = validateExternalUrl(url);
+    if (!check.ok) {
+      return { ok: false, error: check.error };
     }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return { ok: false, error: 'Only http(s) URLs are allowed' };
-    }
-    await shell.openExternal(url);
-    return { ok: true, opened: url };
+    await shell.openExternal(check.url);
+    return { ok: true, opened: check.url };
   },
 });

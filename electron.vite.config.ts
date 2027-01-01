@@ -1,11 +1,10 @@
 import { resolve } from 'path';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'fs';
-import { defineConfig, loadEnv } from 'electron-vite';
+import { defineConfig } from 'electron-vite';
 import type { Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import license, { type Dependency } from 'rollup-plugin-license';
-import updateFeeds from './build/update-feeds';
 
 // ── Прод-сборка ────────────────────────────────────────────────
 // `electron-vite build` минифицирует все три части (esbuild — заодно срезает комментарии) и
@@ -156,19 +155,11 @@ function seatHelper(): Plugin {
   };
 }
 
-export default defineConfig(({ command, mode }) => {
+export default defineConfig(({ command }) => {
   const isBuild = command === 'build';
-  const projectDir = process.cwd();
-  const env = loadEnv(mode, projectDir, 'GA4_');
-  const measurementId = env.GA4_MEASUREMENT_ID?.trim();
-  const apiSecret = env.GA4_API_SECRET?.trim();
-  const ga4 = measurementId && apiSecret ? { measurementId, apiSecret } : null;
-  const platform =
-    process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'linux';
-  const devFeed =
-    !isBuild && process.env.UVI_UPDATER_DEV === '1'
-      ? updateFeeds({ projectDir, mode })[platform].publish
-      : null;
+  // Fork build hygiene: GA4 telemetry and auto-update feed injection are permanently disabled.
+  const ga4 = null;
+  const devFeed = null;
   // Независимое отключение слоёв без изменения настроек профиля.
   const define = {
     __UVI_OPENANI__: 'true',

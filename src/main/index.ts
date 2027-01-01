@@ -1,6 +1,6 @@
 // До импортов, открывающих файлы рабочего профиля.
 import { singleInstanceEnabled } from './single-instance';
-import { app, BrowserWindow, session, systemPreferences } from 'electron';
+import { app, BrowserWindow, globalShortcut, session, systemPreferences } from 'electron';
 import { electronApp, optimizer } from '@electron-toolkit/utils';
 import { initFileLogging } from './logging';
 import { registerAllIpcHandlers } from './ipc';
@@ -8,7 +8,6 @@ import { createWindow, getMainWindow, markQuitting, showMainWindow } from './win
 import { initTray } from './tray';
 import { initAppMenu } from './app-menu';
 import { initAboutPanel } from './about';
-import { initUpdater } from './updater';
 import { initMigration } from './migration';
 import { getThemePreference } from './ipc/theme';
 import { ensureProfiles } from './profiles';
@@ -18,7 +17,8 @@ import { seedDefaultSkills } from './skills';
 import { initScheduler } from './scheduler';
 import { initMcp, closeMcp } from './mcp/manager';
 import { initApiServer } from './api-server';
-import { initAnalytics } from './analytics';
+import { store } from './store';
+import { installCspHeaderGuard } from './security/electron-hardening';
 
 // Файловое логирование — первым делом, до whenReady и остальной
 // инициализации: перехват console.* + crash-хендлеры должны встать раньше любых
@@ -83,9 +83,10 @@ app.whenReady().then(() => {
   // registerAllIpcHandlers — роутер входящих ходов (ipc/agent.ts) уже привязан.
   initApiServer();
 
-  // Статистика установки и запусков. В dev отправку можно включить для
-  // проверки через UVI_ANALYTICS_DEV=1. Настройка пользователя действует всегда.
-  initAnalytics();
+  // Enforce strict Content-Security-Policy response headers on local renderer loads.
+  installCspHeaderGuard(session.defaultSession);
+
+  // Fork build hygiene: GA4 telemetry and auto-updater are permanently disabled.
 
   // Доступ к микрофону для голосового ввода (VAD → STT). Рендер дергает
   // getUserMedia только при включении микрофона — отдаём ему права на media.
@@ -119,9 +120,17 @@ app.whenReady().then(() => {
   // Иконка трея — после createWindow: команды меню адресуются окну Home.
   initTray();
 
-  // Автообновление — после initTray: апдейтер инжектит трею
-  // обработчик «Restart to apply update». В dev и Steam-канале — no-op.
-  initUpdater();
+  // Global Push-to-Talk hotkey (opt-in so background voice does not require ALWAYS mode).
+  const globalPtt = store.get('globalPttHotkey')?.trim();
+  if (globalPtt) {
+    try {
+      globalShortcut.register(globalPtt, () => {
+        getMainWindow()?.webContents.send('tray:command', { type: 'pttTrigger' });
+      });
+    } catch (e) {
+      console.warn('[app] Failed to register global PTT hotkey:', e);
+    }
+  }
 
   // Миграционный мостик смены подписи macOS: в обычных релизах — no-op
   // (константа MIGRATION_DMG_URL = null), в миграционном — лог-строка «armed».
@@ -151,6 +160,7 @@ app.on('window-all-closed', () => {
 // пропускает настоящее закрытие (Quit из трея / Cmd+Q), а не прячет окно.
 app.on('before-quit', () => {
   markQuitting();
+  globalShortcut.unregisterAll();
   void closeMcp();
 });
 

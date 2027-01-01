@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { Screen } from 'electron';
 import type { WindowSurface } from './ledge';
+import { buildScrubbedEnv } from '../security/env';
 
 export interface WindowFeed {
   request(trackedId?: number): void;
@@ -69,7 +70,12 @@ export function windowSurfaces(rows: unknown, pixels?: PixelScreen): WindowSurfa
 // отпускание создаёт новый процесс, в том числе после отказа утилиты.
 export function windowFeed(path: string, args: string[], pixels?: PixelScreen): OpenWindowFeed {
   return (receive, fail) => {
-    const child = spawn(path, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    const child = spawn(path, args, {
+      shell: false,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+      env: buildScrubbedEnv(),
+    });
     const lines = createInterface({ input: child.stdout });
     let closed = false;
     const failed = (err: Error): void => {

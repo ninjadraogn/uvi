@@ -3,6 +3,13 @@ import { getWorkspaceDir } from './paths';
 import { getProfileDir } from './profiles/registry';
 import type { ModulesSettings } from './modules/types';
 import type { SearchSettings } from './search/types';
+import { decryptOptionalSecret, encryptOptionalSecret } from './security/secrets';
+import {
+  decryptModulesSettings,
+  decryptSearchSettings,
+  encryptModulesSettings,
+  encryptSearchSettings,
+} from './security/store-secrets';
 
 export type ThemePreference = 'light' | 'dark' | 'auto';
 
@@ -72,9 +79,32 @@ export interface AppSettings {
   apiServerLan?: boolean;
   /**
    * Bearer-токен API (обязателен на каждый запрос): генерится при первом включении
-   * сервера, перевыпускается кнопкой Regenerate. Plaintext — как ключи Modules.
+   * сервера, перевыпускается кнопкой Regenerate. Encrypted at rest via safeStorage.
    */
   apiServerToken?: string;
+  /** Target profile ID pinned for Local HTTP API turns (never dynamically follows active profile). */
+  apiServerProfileId?: string;
+  /** Pre-approved webhook domains or URL prefixes (empty = webhooks disabled). */
+  apiServerWebhookAllowlist?: string[];
+  /** Optional HMAC-SHA256 signing secret for outbound webhooks (encrypted at rest). */
+  apiServerWebhookSecret?: string;
+  /** Per-token capability scopes for Local HTTP API turns. */
+  apiServerScopes?: {
+    allowTools?: boolean;
+    allowSendFile?: boolean;
+    allowSaveAttachment?: boolean;
+    allowResetSession?: boolean;
+    allowVoice?: boolean;
+    allowAttachments?: boolean;
+  };
+  /** Quit the app completely on main window close instead of hiding to tray. */
+  quitOnWindowClose?: boolean;
+  /** Auto-mute microphone when main window hides to system tray (default true). */
+  muteMicOnTrayHide?: boolean;
+  /** Global Push-to-Talk accelerator hotkey (Electron accelerator). */
+  globalPttHotkey?: string;
+  /** Optional explicit allowlist of app names permitted for open_app. */
+  openAppAllowlist?: string[];
   /** Статистика установки и запусков. Действует в сборках с настроенной GA4. */
   analyticsEnabled?: boolean;
   /**
@@ -237,6 +267,10 @@ export interface ProfileSettings {
    * ВЫКЛЮЧЕН (как у skillsEnabled). Пишется целиком, по образцу skillsEnabled.
    */
   connectorsEnabled?: Record<string, boolean>;
+  /** Per-tool disabled map for MCP connectors (`connectorId__toolName` -> true). */
+  mcpDisabledTools?: Record<string, boolean>;
+  /** Explicit tool allowlist for external/unattended sessions (API, group chats). */
+  externalSessionTools?: string[];
 }
 
 /**
@@ -308,7 +342,7 @@ export const SUBTITLES_HIDE_DELAY_MAX_SEC = 300;
  * Отправку статистики можно отключить в UI «Settings → Privacy».
  * Состав событий определён в analytics/index.ts.
  */
-export const DEFAULT_ANALYTICS_ENABLED = true;
+export const DEFAULT_ANALYTICS_ENABLED = false;
 
 // ============================================
 // Фасад хранилища
@@ -350,6 +384,8 @@ const PROFILE_KEYS: Record<keyof ProfileSettings, true> = {
   skillsEnabled: true,
   firstMeetingAutoDisabled: true,
   connectorsEnabled: true,
+  mcpDisabledTools: true,
+  externalSessionTools: true,
 };
 
 /** Список профильных ключей (перенос старой установки разбирает по нему config.json). */
@@ -378,16 +414,44 @@ function storeFor(key: SettingsKey): Store<Settings> {
   return isProfileKey(key) ? activeProfileStore() : appStore;
 }
 
+function decryptSettingValue<K extends SettingsKey>(key: K, value: Settings[K]): Settings[K] {
+  if (value === undefined) return value;
+  if (key === 'apiServerToken' || key === 'apiServerWebhookSecret') {
+    return decryptOptionalSecret(value as string | undefined) as Settings[K];
+  }
+  if (key === 'modules') {
+    return decryptModulesSettings(value as ModulesSettings | undefined) as Settings[K];
+  }
+  if (key === 'search') {
+    return decryptSearchSettings(value as SearchSettings | undefined) as Settings[K];
+  }
+  return value;
+}
+
+function encryptSettingValue<K extends SettingsKey>(key: K, value: Settings[K]): Settings[K] {
+  if (value === undefined) return value;
+  if (key === 'apiServerToken' || key === 'apiServerWebhookSecret') {
+    return encryptOptionalSecret(value as string | undefined) as Settings[K];
+  }
+  if (key === 'modules') {
+    return encryptModulesSettings(value as ModulesSettings | undefined) as Settings[K];
+  }
+  if (key === 'search') {
+    return encryptSearchSettings(value as SearchSettings | undefined) as Settings[K];
+  }
+  return value;
+}
+
 /**
  * Настройки приложения: общие ключи — в общем файле, профильные — в файле активного
- * профиля. Вызывающие пишут `store.get('modules')`, не думая, где ключ лежит.
+ * профиля. Sensitive keys are transparently encrypted/decrypted via Electron safeStorage.
  */
 export const store = {
   get<K extends SettingsKey>(key: K): Settings[K] {
-    return storeFor(key).get(key);
+    return decryptSettingValue(key, storeFor(key).get(key));
   },
   set<K extends SettingsKey>(key: K, value: Settings[K]): void {
-    storeFor(key).set(key, value);
+    storeFor(key).set(key, encryptSettingValue(key, value));
   },
   delete(key: SettingsKey): void {
     storeFor(key).delete(key);

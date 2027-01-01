@@ -62,7 +62,7 @@ export const updateUserTool = defineTool({
       .min(1)
       .describe('The complete new text of the user profile document (Markdown).'),
   }),
-  risk: 'safe',
+  risk: 'sensitive',
   speakLabel: 'Updating your profile',
   execute: async ({ content }) => {
     const text = content.trim();

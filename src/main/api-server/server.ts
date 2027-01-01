@@ -24,9 +24,10 @@
 // headersTimeout действуют только до полного ПРИЁМА запроса, не на удержание ответа.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { nativeImage } from 'electron';
 import { store } from '../store';
+import { getActiveProfileId } from '../profiles/registry';
 import {
   getIncomingTurnRouter,
   toolAvailable,
@@ -42,6 +43,14 @@ import {
   type ApiTurnContext,
   type OutgoingApiFile,
 } from './webhook';
+import {
+  ApiRateLimiter,
+  resolveApiTokenScopes,
+  runPreBodySecurityGates,
+  validateApiWebhook,
+  writeJsonResponse,
+  type ApiTokenScopes,
+} from './core';
 
 /** Кап тела запроса целиком (текст + все файлы). */
 const MAX_BODY_BYTES = 50 * 1024 * 1024;
@@ -51,6 +60,8 @@ const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_IMAGES = 3;
 /** Кап очереди непроцессированных запросов (202 уже отвечен) — бэкстоп памяти. */
 const MAX_PENDING = 32;
+/** Strict per-client rate limit: 30 requests per 60 seconds. */
+const rateLimiter = new ApiRateLimiter(30, 60_000);
 
 /** MIME картинок, которые мультимодальные провайдеры едят «как есть» (зеркало вотчера) —
  *  фолбэк, когда nativeImage не смог декодировать байты (webp/gif) и даунскейл невозможен. */
@@ -136,6 +147,8 @@ interface ApiJob {
    *  агента в теле (200). false ⇒ webhook-режим либо fire-and-forget (202 сразу). */
   sync: boolean;
   files: ParsedFile[];
+  scopes: ApiTokenScopes;
+  abortSignal?: AbortSignal;
 }
 
 /** Результат проведённого хода (runJob): sync-клиенту уходит телом 200. */
@@ -149,27 +162,7 @@ interface ApiTurnOutcome {
 // ---------------------------------------------------------------------- ответы
 
 function respond(res: ServerResponse, code: number, payload: unknown): void {
-  const body = JSON.stringify(payload);
-  res.writeHead(code, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
-  });
-  res.end(body);
-}
-
-// ------------------------------------------------------------------------ auth
-
-// Timing-safe сравнение Bearer-токена: сравниваем sha256-дайджесты (равная длина буферов —
-// требование timingSafeEqual; заодно не зависит от длины присланного). Токен читается из
-// store НА КАЖДЫЙ запрос — Regenerate действует мгновенно, без рестарта сервера.
-function tokenMatches(header: string | undefined): boolean {
-  const token = store.get('apiServerToken');
-  if (!token || !header) return false;
-  const m = /^Bearer\s+(.+)$/i.exec(header.trim());
-  if (!m) return false;
-  const a = createHash('sha256').update(m[1]).digest();
-  const b = createHash('sha256').update(token).digest();
-  return timingSafeEqual(a, b);
+  writeJsonResponse(res, code, payload);
 }
 
 // ------------------------------------------------------------------ чтение тела
@@ -261,7 +254,11 @@ async function parseMultipart(body: Buffer, contentType: string): Promise<ParseR
 
 type ValidationResult = { ok: true; job: ApiJob } | { ok: false; code: number; error: string };
 
-function validate(parsed: ParsedBody): ValidationResult {
+async function validate(
+  parsed: ParsedBody,
+  scopes: ApiTokenScopes,
+  abortSignal?: AbortSignal,
+): Promise<ValidationResult> {
   const { message, webhook, voice, wait, files } = parsed;
   if (message !== undefined && typeof message !== 'string') {
     return { ok: false, code: 400, error: 'message must be a string' };
@@ -275,19 +272,27 @@ function validate(parsed: ParsedBody): ValidationResult {
   if (wait !== undefined && typeof wait !== 'boolean') {
     return { ok: false, code: 400, error: 'wait must be a boolean' };
   }
+  if (files.length > 0 && !scopes.allowAttachments) {
+    return {
+      ok: false,
+      code: 403,
+      error: 'API attachments are disabled by token scope (allowAttachments).',
+    };
+  }
   const text = (message ?? '').trim();
   if (!text && files.length === 0) {
     return { ok: false, code: 400, error: 'message must not be empty (or attach a file)' };
   }
   let webhookUrl: string | undefined;
   if (webhook !== undefined && webhook.trim()) {
-    try {
-      const u = new URL(webhook.trim());
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('bad protocol');
-      webhookUrl = u.toString();
-    } catch {
-      return { ok: false, code: 400, error: 'webhook must be a valid http(s) URL' };
+    const check = await validateApiWebhook(
+      webhook.trim(),
+      store.get('apiServerWebhookAllowlist') ?? [],
+    );
+    if (!check.ok) {
+      return { ok: false, code: check.code, error: check.error };
     }
+    webhookUrl = check.url;
   }
   for (const f of files) {
     if (f.bytes.byteLength > MAX_FILE_BYTES) {
@@ -304,12 +309,11 @@ function validate(parsed: ParsedBody): ValidationResult {
       id: randomUUID(),
       message: text,
       webhook: webhookUrl,
-      voice: voice === true,
-      // Sync — дефолт запроса без webhook; wait:false возвращает прежний fire-and-forget
-      // (нужен автоматизациям, которым ответ не нужен: Shortcuts/cron с voice:true).
-      // При webhook поле wait игнорируется — режим задаёт сам webhook.
+      voice: voice === true && scopes.allowVoice,
       sync: !webhookUrl && wait !== false,
       files,
+      scopes,
+      abortSignal,
     },
   };
 }
@@ -464,17 +468,28 @@ async function runJob(job: ApiJob): Promise<ApiTurnOutcome> {
       ? { id: job.id, inlineFiles: [] }
       : { id: job.id };
   setCurrentApiTurn(turnCtx);
+  // Build restricted external tool allowlist from token scopes + profile externalSessionTools.
+  const allowedExternalTools: string[] = [];
+  if (job.scopes.allowTools) {
+    const profileExternal = store.get('externalSessionTools') ?? [];
+    for (const t of profileExternal) allowedExternalTools.push(t);
+    if (job.scopes.allowSendFile) allowedExternalTools.push('send_file');
+    if (job.scopes.allowSaveAttachment) allowedExternalTools.push('save_attachment');
+  }
+
   let reply: { text: string; model: string };
   try {
     reply = await route({
       text: raw,
       display,
-      // Матч системных команд (/new) — по чистому message (display несёт медиа-маркеры).
       commandText: job.message,
       origin: 'api',
       channel: 'API',
       voiceOnInbound: job.voice,
-      allowCommands: true,
+      allowCommands: job.scopes.allowResetSession,
+      isolatedSession: true,
+      allowedTools: allowedExternalTools,
+      abortSignal: job.abortSignal,
       ...(images.length > 0 ? { images } : {}),
     });
   } finally {
@@ -509,22 +524,21 @@ async function runJob(job: ApiJob): Promise<ApiTurnOutcome> {
 // ------------------------------------------------------------------ HTTP-вход
 
 async function processRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  const pathname = new URL(req.url ?? '/', 'http://local').pathname;
-  if (pathname !== '/v1/message') {
-    respond(res, 404, { error: 'Not found' });
-    return;
-  }
-  if (req.method !== 'POST') {
-    respond(res, 405, { error: 'Method not allowed — use POST' });
-    return;
-  }
-  // Auth до чтения тела — не принимаем мегабайты от неавторизованного клиента.
-  if (!tokenMatches(req.headers.authorization)) {
-    respond(res, 401, { error: 'Invalid or missing Bearer token' });
-    return;
-  }
-  if (pendingCount >= MAX_PENDING) {
-    respond(res, 429, { error: 'Too many pending requests — try again later' });
+  const scopes = resolveApiTokenScopes(store.get('apiServerScopes'));
+  // Run CORS/Origin, method, rate-limit, constant-time Bearer auth, and pinned profile
+  // gates BEFORE reading a single byte of request body.
+  const gate = runPreBodySecurityGates(req, {
+    getExpectedToken: () => store.get('apiServerToken'),
+    getPinnedProfileId: () => store.get('apiServerProfileId'),
+    getActiveProfileId,
+    getScopes: () => scopes,
+    getWebhookAllowlist: () => store.get('apiServerWebhookAllowlist') ?? [],
+    getPendingCount: () => pendingCount,
+    maxPending: MAX_PENDING,
+    rateLimiter,
+  });
+  if (!gate.ok) {
+    respond(res, gate.code, { error: gate.error });
     return;
   }
 
@@ -547,7 +561,14 @@ async function processRequest(req: IncomingMessage, res: ServerResponse): Promis
     respond(res, 400, { error: parsed.error });
     return;
   }
-  const v = validate(parsed.value);
+
+  // Honor client disconnect for sync turns via AbortController.
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) abortController.abort();
+  });
+
+  const v = await validate(parsed.value, scopes, abortController.signal);
   if (!v.ok) {
     respond(res, v.code, { error: v.error });
     return;

@@ -36,6 +36,7 @@ import { readWakeWordSettings, type WakeWordSettings } from '../agent/wake-word'
 import {
   readApiServerSettings,
   ensureApiServerToken,
+  ensureApiServerPinnedProfile,
   applyApiServerSettings,
   type ApiServerSettings,
 } from '../api-server';
@@ -364,10 +365,14 @@ export function registerSettingsHandlers(): void {
       if (typeof patch !== 'object' || patch === null) {
         throw new Error('Settings payload must be an object');
       }
-      const { enabled, port, lan } = patch as Record<string, unknown>;
+      const { enabled, port, profileId, webhookAllowlist, webhookSecret, scopes } =
+        patch as Record<string, unknown>;
       if (enabled !== undefined) {
         if (typeof enabled !== 'boolean') throw new Error('enabled must be a boolean');
-        if (enabled) ensureApiServerToken();
+        if (enabled) {
+          ensureApiServerToken();
+          ensureApiServerPinnedProfile();
+        }
         store.set('apiServerEnabled', enabled);
       }
       if (port !== undefined) {
@@ -376,14 +381,88 @@ export function registerSettingsHandlers(): void {
         }
         store.set('apiServerPort', port);
       }
-      if (lan !== undefined) {
-        if (typeof lan !== 'boolean') throw new Error('lan must be a boolean');
-        store.set('apiServerLan', lan);
+      // Unencrypted LAN bind is permanently disabled (strict 127.0.0.1 loopback only).
+      store.set('apiServerLan', false);
+      if (profileId !== undefined) {
+        if (typeof profileId !== 'string' || !profileId.trim()) {
+          throw new Error('profileId must be a non-empty string');
+        }
+        store.set('apiServerProfileId', profileId.trim());
+      }
+      if (webhookAllowlist !== undefined) {
+        if (
+          !Array.isArray(webhookAllowlist) ||
+          !webhookAllowlist.every((x) => typeof x === 'string')
+        ) {
+          throw new Error('webhookAllowlist must be an array of strings');
+        }
+        store.set(
+          'apiServerWebhookAllowlist',
+          webhookAllowlist.map((s) => s.trim()).filter(Boolean),
+        );
+      }
+      if (webhookSecret !== undefined) {
+        if (typeof webhookSecret !== 'string') throw new Error('webhookSecret must be a string');
+        if (webhookSecret.trim()) store.set('apiServerWebhookSecret', webhookSecret.trim());
+        else store.delete('apiServerWebhookSecret');
+      }
+      if (scopes !== undefined) {
+        if (typeof scopes !== 'object' || scopes === null) {
+          throw new Error('scopes must be an object');
+        }
+        const s = scopes as Record<string, unknown>;
+        store.set('apiServerScopes', {
+          allowTools: s.allowTools === true,
+          allowSendFile: s.allowSendFile === true,
+          allowSaveAttachment: s.allowSaveAttachment === true,
+          allowResetSession: s.allowResetSession === true,
+          allowVoice: s.allowVoice === true,
+          allowAttachments: s.allowAttachments === true,
+        });
       }
       await applyApiServerSettings();
       return readApiServerSettings();
     },
   );
+
+  // Privacy / background behavior settings (Section 1.7)
+  ipcMain.handle('settings:getBackgroundPrivacy', () => ({
+    quitOnWindowClose: store.get('quitOnWindowClose') === true,
+    muteMicOnTrayHide: store.get('muteMicOnTrayHide') !== false,
+    globalPttHotkey: store.get('globalPttHotkey') ?? '',
+  }));
+  ipcMain.handle('settings:setBackgroundPrivacy', (_event, patch: unknown) => {
+    if (typeof patch !== 'object' || patch === null) {
+      return Promise.reject(new Error('Settings payload must be an object'));
+    }
+    const { quitOnWindowClose, muteMicOnTrayHide, globalPttHotkey } = patch as Record<
+      string,
+      unknown
+    >;
+    if (quitOnWindowClose !== undefined) {
+      if (typeof quitOnWindowClose !== 'boolean') {
+        return Promise.reject(new Error('quitOnWindowClose must be a boolean'));
+      }
+      store.set('quitOnWindowClose', quitOnWindowClose);
+    }
+    if (muteMicOnTrayHide !== undefined) {
+      if (typeof muteMicOnTrayHide !== 'boolean') {
+        return Promise.reject(new Error('muteMicOnTrayHide must be a boolean'));
+      }
+      store.set('muteMicOnTrayHide', muteMicOnTrayHide);
+    }
+    if (globalPttHotkey !== undefined) {
+      if (typeof globalPttHotkey !== 'string') {
+        return Promise.reject(new Error('globalPttHotkey must be a string'));
+      }
+      store.set('globalPttHotkey', globalPttHotkey.trim());
+    }
+    return {
+      quitOnWindowClose: store.get('quitOnWindowClose') === true,
+      muteMicOnTrayHide: store.get('muteMicOnTrayHide') !== false,
+      globalPttHotkey: store.get('globalPttHotkey') ?? '',
+    };
+  });
 
   // Перевыпуск токена (кнопка Regenerate): старый умирает мгновенно — auth читает
   // store per-request, рестарт сервера не нужен.

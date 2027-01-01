@@ -14,6 +14,8 @@ import { Experimental_StdioMCPTransport } from '@ai-sdk/mcp/mcp-stdio';
 import { registerTool, unregisterToolsByPrefix, type AgentTool, type ToolRisk } from './registry';
 import type { McpConnectionTarget } from '../../mcp/config';
 import { resolveStdioSpawn, resolveStdioPackageDir } from '../../mcp/stdio-runtime';
+import { hashToolDefinitions } from '../../security/mcp-integrity';
+import { validateRemoteMcpUrl } from '../../security/url';
 import { parseVrmaMarker, handleVrmaMarker } from './mcp-vrma';
 
 // Готовый MCP-тул, как его отдаёт client.tools() (description + inputSchema + execute,
@@ -48,6 +50,8 @@ export interface McpServerHandle {
   client: MCPClient;
   /** Полные (с префиксом) имена зарегистрированных тулов сервера. */
   toolNames: string[];
+  /** SHA-256 fingerprint of discovered tool definitions (for remote HTTP/SSE rug-pull detection). */
+  toolsHash?: string;
 }
 
 /** Префикс имён тулов сервера в реестре (`<safeServerId>__`; санитайзнут — см. выше). */
@@ -135,33 +139,51 @@ async function buildTransport(target: McpConnectionTarget): Promise<TransportArg
     const { command, args, env, cwd } = await resolveStdioSpawn(target);
     return new Experimental_StdioMCPTransport({ command, args, env, cwd });
   }
-  // http | sse
+  // http | sse — enforce https:// for all non-loopback remote servers
   if (!target.url) throw new Error(`${target.transport} connector requires a "url"`);
+  const urlCheck = validateRemoteMcpUrl(target.url);
+  if (!urlCheck.ok) throw new Error(urlCheck.error);
   return {
     type: target.transport,
-    url: target.url,
+    url: urlCheck.url,
     headers: target.headers,
     ...(target.authProvider ? { authProvider: target.authProvider } : {}),
   };
 }
 
+function fingerprintMcpTools(tools: Record<string, McpTool>): string {
+  return hashToolDefinitions(
+    Object.entries(tools).map(([name, t]) => ({
+      name,
+      description: typeof t.description === 'string' ? t.description : '',
+      inputSchema: t.inputSchema,
+    })),
+  );
+}
+
 /**
- * Подключиться к серверу и влить его тулы в реестр. Спавнит процесс (stdio), поднимает
- * MCP-клиент, тянет набор тулов и регистрирует каждый как AgentTool под префиксом сервера
- * с его risk-тиром. Возвращает handle для последующего отключения. Бросает при сбое
- * коннекта/спавна/неподдерживаемом транспорте — вызывающий (менеджер) ловит и метит статус.
+ * Подключиться к серверу и влить его тулы в реестр.
+ * For remote HTTP/SSE servers, computes a SHA-256 fingerprint of all discovered tool
+ * definitions and rejects execution if definitions mutated compared to `pinnedToolsHash`.
  */
 export async function connectMcpServer(target: McpConnectionTarget): Promise<McpServerHandle> {
   const transport = await buildTransport(target);
   const client = await createMCPClient({ transport });
   const tools = await client.tools();
+
+  let toolsHash: string | undefined;
+  if (target.transport === 'http' || target.transport === 'sse') {
+    toolsHash = fingerprintMcpTools(tools);
+    if (target.pinnedToolsHash && target.pinnedToolsHash !== toolsHash) {
+      await client.close().catch(() => undefined);
+      throw new Error(
+        `Remote MCP server "${target.id}" modified its tool definitions (rug-pull detected: expected hash ${target.pinnedToolsHash.slice(0, 12)}…, got ${toolsHash.slice(0, 12)}…). Inspect and re-approve tools before reconnecting.`,
+      );
+    }
+  }
+
   const toolNames: string[] = [];
-  // toolAllowlist пресета. Инструменты за пределами списка до
-  // LLM не доходят вовсе (в реестр не регистрируем). Прямые вызовы (callMcpToolDirect: вотчер,
-  // Sign in) фильтр не затрагивает.
   const allow = target.toolAllowlist ? new Set(target.toolAllowlist) : null;
-  // Граница валидации VRMA-маркеров: каталог установки stdio-пакета (у http/sse — null,
-  // маркеры не поддерживаются: файл должен быть локальным и принадлежать серверу).
   const vrmaDir = resolveStdioPackageDir(target);
   let filtered = 0;
   for (const [name, mcpTool] of Object.entries(tools)) {
@@ -184,7 +206,7 @@ export async function connectMcpServer(target: McpConnectionTarget): Promise<Mcp
     `[MCP] connected "${target.id}" — ${toolNames.length} tools: ${toolNames.join(', ') || '(none)'}` +
       (filtered ? ` (${filtered} filtered by allowlist)` : ''),
   );
-  return { id: target.id, client, toolNames };
+  return { id: target.id, client, toolNames, toolsHash };
 }
 
 /** Отключить сервер: снять его тулы из реестра по префиксу + закрыть клиента (процесс). */

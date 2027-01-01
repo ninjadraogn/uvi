@@ -45,6 +45,18 @@ export interface IncomingTurnRequest {
    * Байты живут только в памяти контекста хода: в History/персист не попадают.
    */
   images?: IncomingImage[];
+  /**
+   * Isolate this external turn from private desktop conversation history and USER.md/MEMORY.md.
+   */
+  isolatedSession?: boolean;
+  /**
+   * Explicit restrictive tool allowlist for external/unattended turns (empty array = no tools).
+   */
+  allowedTools?: string[];
+  /**
+   * Optional AbortSignal (e.g. from sync HTTP API client disconnect) to cancel the active turn.
+   */
+  abortSignal?: AbortSignal;
 }
 
 export type IncomingTurnRouter = (

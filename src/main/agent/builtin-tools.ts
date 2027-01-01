@@ -29,14 +29,40 @@ function readEnabled(): boolean {
   return store.get('builtinToolsEnabled') !== false;
 }
 
+/**
+ * High-impact built-in tools disabled by default on new profiles (opt-in via Settings → Tools).
+ */
+export const DEFAULT_DISABLED_BUILTIN_TOOLS: readonly string[] = [
+  'take_screenshot',
+  'clipboard_read',
+  'clipboard_write',
+  'open_app',
+  'open_path',
+  'open_url',
+  'download_file',
+  'send_file',
+  'save_attachment',
+  'schedule_task',
+  'write_file',
+  'edit_file',
+  'delete_file',
+  'move_file',
+  'copy_file',
+  'create_folder',
+];
+
 // Только известные тулы страницы: мусор и снятые тулы в выборку не попадают.
+// When `builtinToolsDisabled` is unset (new profile), seed high-impact tools as disabled.
 function readDisabled(): Set<string> {
   const v = store.get('builtinToolsDisabled');
-  return new Set(
-    Array.isArray(v)
-      ? v.filter((x): x is string => typeof x === 'string' && isControlledBuiltinTool(x))
-      : [],
-  );
+  if (Array.isArray(v)) {
+    return new Set(
+      v.filter((x): x is string => typeof x === 'string' && isControlledBuiltinTool(x)),
+    );
+  }
+  const seeded = DEFAULT_DISABLED_BUILTIN_TOOLS.filter(isControlledBuiltinTool);
+  store.set('builtinToolsDisabled', seeded);
+  return new Set(seeded);
 }
 
 /** Снимок настроек страницы. */
@@ -64,12 +90,32 @@ export function setBuiltinToolEnabled(name: string, enabled: boolean): void {
   store.set('builtinToolsDisabled', [...disabled]);
 }
 
+/** Read per-tool disabled map for MCP tools (`connectorId__toolName` -> true). */
+export function getMcpDisabledTools(): Record<string, boolean> {
+  const raw = store.get('mcpDisabledTools');
+  return raw && typeof raw === 'object' ? { ...raw } : {};
+}
+
+/** Enable or disable an individual MCP tool (`connectorId__toolName`). */
+export function setMcpToolEnabled(toolName: string, enabled: boolean): Record<string, boolean> {
+  const map = getMcpDisabledTools();
+  if (enabled) delete map[toolName];
+  else map[toolName] = true;
+  store.set('mcpDisabledTools', map);
+  return map;
+}
+
 /**
- * Фильтр ручной настройки для resolveAvailableTools: читает store ОДИН раз и отдаёт
- * проверку по имени. Тулы вне страницы (MCP, speaker-тулы) настройка не трогает — true.
+ * User allow filter for resolveAvailableTools: enforces both Settings → Tools toggles
+ * for built-in tools AND per-tool MCP enable/disable toggles (`mcpDisabledTools`).
  */
 export function builtinToolsUserFilter(): (name: string) => boolean {
   const enabled = readEnabled();
   const disabled = readDisabled();
-  return (name) => !isControlledBuiltinTool(name) || (enabled && !disabled.has(name));
+  const mcpDisabled = getMcpDisabledTools();
+  return (name) => {
+    if (isControlledBuiltinTool(name)) return enabled && !disabled.has(name);
+    if (mcpDisabled[name] === true) return false;
+    return true;
+  };
 }

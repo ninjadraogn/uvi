@@ -36,6 +36,9 @@ import { execFile, spawn } from 'node:child_process';
 import * as path from 'node:path';
 import { z } from 'zod';
 import { defineTool } from '../registry';
+import { store } from '../../../store';
+import { buildScrubbedEnv } from '../../../security/env';
+import { checkOpenAppAllowed } from '../../../security/app-launch';
 
 /** Результат попытки запуска (внутренний). `launched` — что реально запущено, если имя уточнилось. */
 type LaunchResult = { ok: true; launched?: string } | { ok: false; error: string };
@@ -63,7 +66,12 @@ function spawnDetached(file: string, args: string[]): Promise<NodeJS.ErrnoExcept
   return new Promise((resolve) => {
     let settled = false;
     // Без `signal`: процесс отцеплен и не ожидается, поздний Stop не должен его убивать.
-    const child = spawn(file, args, { detached: true, stdio: 'ignore' });
+    const child = spawn(file, args, {
+      shell: false,
+      detached: true,
+      stdio: 'ignore',
+      env: buildScrubbedEnv(),
+    });
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
@@ -84,7 +92,7 @@ function launchMac(name: string, signal: AbortSignal): Promise<LaunchResult> {
     execFile(
       'open',
       ['-a', name],
-      { signal, timeout: LAUNCHER_TIMEOUT_MS },
+      { shell: false, signal, timeout: LAUNCHER_TIMEOUT_MS, env: buildScrubbedEnv() },
       (err, _stdout, stderr) => {
         if (err) {
           const msg = (stderr || err.message || '').trim();
@@ -196,11 +204,12 @@ function lookupWindowsApp(name: string, signal: AbortSignal): Promise<WindowsLoo
       powershell,
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', WIN_LOOKUP_ENCODED],
       {
+        shell: false,
         signal,
         timeout: LOOKUP_TIMEOUT_MS,
         windowsHide: true,
         maxBuffer: 4 * 1024 * 1024,
-        env: { ...process.env, [LOOKUP_NAME_ENV]: name },
+        env: buildScrubbedEnv({ [LOOKUP_NAME_ENV]: name }),
       },
       (err, stdout) => {
         if (err) {
@@ -278,7 +287,13 @@ function launchViaStart(name: string, signal: AbortSignal): Promise<LaunchResult
     execFile(
       'cmd',
       ['/c', 'start', '', name],
-      { signal, timeout: LAUNCHER_TIMEOUT_MS, windowsHide: true },
+      {
+        shell: false,
+        signal,
+        timeout: LAUNCHER_TIMEOUT_MS,
+        windowsHide: true,
+        env: buildScrubbedEnv(),
+      },
       (err, _stdout, stderr) => {
         if (err) {
           const msg = (stderr || err.message || '').trim();
@@ -365,6 +380,10 @@ export const openAppTool = defineTool({
     if (hasControlChars(name)) return { ok: false, error: 'Invalid application name.' };
     if (process.platform === 'win32' && WINDOWS_META.test(name)) {
       return { ok: false, error: 'Invalid application name.' };
+    }
+    const allowCheck = checkOpenAppAllowed(name, store.get('openAppAllowlist'));
+    if (!allowCheck.ok) {
+      return { ok: false, error: allowCheck.error };
     }
 
     let result: LaunchResult;

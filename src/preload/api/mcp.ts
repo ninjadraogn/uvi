@@ -183,6 +183,18 @@ export const mcpApi = {
   signInCancel: () => ipcRenderer.invoke('mcp:signInCancel') as Promise<void>,
   /** Живая проверка статуса входа (модалка на открытии + поллинг завершения): true/false или null. */
   authStatus: (id: string) => ipcRenderer.invoke('mcp:authStatus', id) as Promise<boolean | null>,
+  getDisabledTools: () =>
+    ipcRenderer.invoke('mcp:getDisabledTools') as Promise<Record<string, boolean>>,
+  setToolEnabled: (toolName: string, enabled: boolean) =>
+    ipcRenderer.invoke('mcp:setToolEnabled', toolName, enabled) as Promise<Record<string, boolean>>,
+  approveTarballHash: (id: string) =>
+    ipcRenderer.invoke('mcp:approveTarballHash', id) as Promise<ConnectorView[]>,
+  approveToolsHash: (id: string) =>
+    ipcRenderer.invoke('mcp:approveToolsHash', id) as Promise<ConnectorView[]>,
+  setTargetProfile: (id: string, profileId: string) =>
+    ipcRenderer.invoke('mcp:setTargetProfile', id, profileId) as Promise<ConnectorView[]>,
+  grantProfileAccess: (id: string) =>
+    ipcRenderer.invoke('mcp:grantProfileAccess', id) as Promise<ConnectorView[]>,
 };
 
 export type McpApi = typeof mcpApi;

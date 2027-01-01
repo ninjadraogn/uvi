@@ -30,8 +30,10 @@ import {
   resolveConnector,
   toConnectionTarget,
   connectionKey,
+  updateConnector,
   type ResolvedConnector,
 } from './config';
+import { validateExternalUrl } from '../security/url';
 import {
   gcStdioInstalls,
   isPresetAvailable,
@@ -119,6 +121,9 @@ async function bringUp(c: ResolvedConnector): Promise<void> {
   runtimes.set(c.id, { id: c.id, key, status: 'connecting', toolNames: [] });
   try {
     const handle = await connectMcpServer(target);
+    if (handle.toolsHash && !target.pinnedToolsHash) {
+      updateConnector(c.id, { pinnedToolsHash: handle.toolsHash });
+    }
     runtimes.set(c.id, {
       id: c.id,
       key,
@@ -307,7 +312,9 @@ export async function mcpSignIn(id: string): Promise<McpSignInResult> {
       const text = mcpResultText(res);
       const url = si.extractAuthUrl?.(text);
       if (url) {
-        await shell.openExternal(url); // тул отдал URL — открываем браузер сами
+        const check = validateExternalUrl(url);
+        if (!check.ok) return { ok: false, error: `Blocked sign-in URL: ${check.error}` };
+        await shell.openExternal(check.url); // тул отдал URL — открываем браузер сами
         return { ok: true, awaiting: true };
       }
       // URL нет: тул уже завершил вход ИЛИ уже авторизован — подтверждаем статусом.
@@ -353,6 +360,7 @@ async function spawnSignIn(c: ResolvedConnector, extraArgs: string[]): Promise<M
   signInProc?.kill(); // предыдущий (если завис) — оборвать
   return new Promise<McpSignInResult>((resolve) => {
     const proc = spawn(cmd.command, [...cmd.args, ...extraArgs], {
+      shell: false,
       env: cmd.env,
       cwd: cmd.cwd,
       stdio: ['ignore', 'ignore', 'pipe'],

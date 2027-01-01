@@ -18,6 +18,8 @@
 // не POST'ит, а копит файлы в контексте — server.ts кладёт их полем files[] в HTTP-ответ.
 
 import { net } from 'electron';
+import { store } from '../store';
+import { postValidatedWebhook } from './core';
 
 /** Таймаут POST'а на webhook — принимающая сторона может быть медленным скриптом. */
 const WEBHOOK_TIMEOUT_MS = 30_000;
@@ -56,13 +58,12 @@ export function setCurrentApiTurn(ctx: ApiTurnContext | null): void {
 
 /** POST JSON на webhook. Бросает на сетевой/HTTP-ошибке — вызывающий логирует/оборачивает. */
 export async function postToWebhook(webhook: string, payload: unknown): Promise<void> {
-  const res = await net.fetch(webhook, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+  await postValidatedWebhook(webhook, payload, {
+    allowlist: store.get('apiServerWebhookAllowlist') ?? [],
+    signingSecret: store.get('apiServerWebhookSecret') || undefined,
+    timeoutMs: WEBHOOK_TIMEOUT_MS,
+    fetchImpl: net.fetch,
   });
-  if (!res.ok) throw new Error(`webhook responded ${res.status}`);
 }
 
 /** Результат отправки файла вызвавшему (send_file — ошибки уходят текстом модели). */

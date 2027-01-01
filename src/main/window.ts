@@ -1,9 +1,10 @@
-import { shell, BrowserWindow, screen, nativeTheme } from 'electron';
+import { app, BrowserWindow, screen, nativeTheme } from 'electron';
 import { join } from 'path';
 import { is } from '@electron-toolkit/utils';
 import { createThemedWindow, mapToNative } from './ipc/theme';
-import { ThemePreference } from './store';
+import { store, ThemePreference } from './store';
 import { bindHomeWebContents, setHomeHiddenThrottlingHold } from './background-throttling';
+import { hardenWebContents, SECURE_WEB_PREFERENCES } from './security/electron-hardening';
 import icon from '../../resources/icon.png?asset';
 
 // Ссылка на главное окно (Home) — для трея (команды меню, Show UVI) и activate на
@@ -72,8 +73,8 @@ export function createWindow(themePreference: ThemePreference): BrowserWindow {
     ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 18, y: 19 } } : {}),
     ...(process.platform === 'linux' ? { icon } : {}),
     webPreferences: {
+      ...SECURE_WEB_PREFERENCES,
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
     },
   });
   mainWindow = win;
@@ -85,37 +86,32 @@ export function createWindow(themePreference: ThemePreference): BrowserWindow {
     if (!quitting) win.show();
   });
 
-  // hide-to-tray: «✕»/Cmd+W прячут окно вместо закрытия — renderer живёт,
-  // микрофон/агент/насос компаньона работают фоном, управление — из трея. Настоящий
-  // выход — Quit в трее / Cmd+Q: before-quit ставит markQuitting, и close проходит.
+  // Hide-to-tray vs Quit-on-close: respect explicit `quitOnWindowClose` preference.
   win.on('close', (event) => {
     if (quitting) return;
+    if (store.get('quitOnWindowClose') === true) {
+      quitting = true;
+      app.quit();
+      return;
+    }
     event.preventDefault();
     win.hide();
   });
 
-  // Спрятанное окно: снять фоновый троттлинг (VAD/таймеры/насос компаньона не должны
-  // замирать) и сообщить renderer'у — тот ставит рендер аватара на паузу (с выключенным
-  // троттлингом rAF в скрытом окне продолжает жечь GPU сам по себе). Показ — обратно.
+  // Auto-mute microphone when hidden to tray unless user explicitly opted out (`muteMicOnTrayHide: false`).
   win.on('hide', () => {
     setHomeHiddenThrottlingHold(true);
     win.webContents.send('tray:visibility', { hidden: true });
+    if (store.get('muteMicOnTrayHide') !== false) {
+      win.webContents.send('tray:command', { type: 'setMic', enabled: false });
+    }
   });
   win.on('show', () => {
     setHomeHiddenThrottlingHold(false);
     win.webContents.send('tray:visibility', { hidden: false });
   });
 
-  // В релизе для диагностики используем workspace/logs, консоль окна помечается
-  // тегом [renderer]. В dev DevTools по F12 открывает
-  // optimizer.watchWindowShortcuts (index.ts), в проде он же блокирует
-  // devtools-шорткаты, а View-меню с Toggle Developer Tools в прод-сборку не
-  // попадает (app-menu.ts).
-
-  win.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url);
-    return { action: 'deny' };
-  });
+  hardenWebContents(win, { allowExternalLinks: true });
 
   // HMR for renderer base on electron-vite cli.
   // Load the remote URL for development or the local html file for production.

@@ -28,14 +28,13 @@ import { Trans, useTranslation } from 'react-i18next';
 
 type ApiServerState = Awaited<ReturnType<typeof window.electronSettings.getApiServer>>;
 
-// Пример — код, не переводится. Подставляются текущие порт и токен (готов к запуску из
-// терминала); до первого включения сервера токена нет — плейсхолдер.
-function exampleRequest(port: number, token: string | undefined): string {
+// Example snippet uses a placeholder token — NEVER writes the live Bearer token to the clipboard.
+function exampleRequest(port: number): string {
   return [
     `curl -X POST http://127.0.0.1:${port}/v1/message \\`,
-    `  -H "Authorization: Bearer ${token || 'YOUR_TOKEN'}" \\`,
+    `  -H "Authorization: Bearer <YOUR_API_TOKEN>" \\`,
     `  -H "Content-Type: application/json" \\`,
-    `  -d '{"message": "Hello!", "voice": true}'`,
+    `  -d '{"message": "Hello!"}'`,
   ].join('\n');
 }
 
@@ -73,7 +72,7 @@ function SettingsApiPage(): React.JSX.Element {
     await apply({ port });
   };
 
-  const example = exampleRequest(state?.port ?? 4820, state?.token);
+  const example = exampleRequest(state?.port ?? 4820);
 
   const status = state?.status;
   const statusColor = status?.running ? 'green' : status?.error ? 'red' : 'gray';
@@ -137,11 +136,11 @@ function SettingsApiPage(): React.JSX.Element {
         </Stack>
 
         <Switch
-          checked={state?.lan ?? false}
-          disabled={!state}
-          onChange={(e) => void apply({ lan: e.currentTarget.checked })}
+          checked={false}
+          disabled
+          onChange={() => undefined}
           label={t('api.lan.label')}
-          description={t('api.lan.description')}
+          description="Disabled for security: the Local HTTP API binds strictly to 127.0.0.1. Use a TLS reverse proxy or SSH tunnel for remote access."
         />
         <Text size="xs" c="dimmed">
           {t('api.lanWarning')}
@@ -155,6 +154,7 @@ function SettingsApiPage(): React.JSX.Element {
             <TextInput
               style={{ flex: 1 }}
               maw={480}
+              type="password"
               readOnly
               value={state?.token ?? ''}
               placeholder={t('api.tokenPlaceholder')}

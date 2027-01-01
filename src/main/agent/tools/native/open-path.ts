@@ -18,6 +18,7 @@ import { shell } from 'electron';
 import { z } from 'zod';
 import { defineTool } from '../registry';
 import { resolveWithinRoots } from '../../fs-access';
+import { checkOpenPathAllowed } from '../../../security/app-launch';
 
 export const openPathTool = defineTool({
   name: 'open_path',
@@ -34,6 +35,8 @@ export const openPathTool = defineTool({
   execute: async ({ path: input }) => {
     const r = await resolveWithinRoots(input);
     if (!r.ok) return { ok: false, error: r.error };
+    const extCheck = checkOpenPathAllowed(r.real);
+    if (!extCheck.ok) return { ok: false, error: extCheck.error };
     // shell.openPath: пустая строка = успех, непустая = текст ошибки ОС.
     const err = await shell.openPath(r.real);
     if (err) return { ok: false, error: err };

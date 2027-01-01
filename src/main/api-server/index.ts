@@ -13,7 +13,9 @@
 import { createServer, type Server } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { store } from '../store';
+import { getActiveProfileId } from '../profiles/registry';
 import { handleApiRequest } from './server';
+import { resolveApiTokenScopes, type ApiTokenScopes } from './core';
 
 /** Дефолтный порт API-сервера (нейтральный, вне популярных дев-портов). */
 export const DEFAULT_API_SERVER_PORT = 4820;
@@ -28,9 +30,18 @@ export interface ApiServerStatus {
 export interface ApiServerSettings {
   enabled: boolean;
   port: number;
+  /** Always false: unencrypted LAN exposure is disabled (bind strictly to 127.0.0.1). */
   lan: boolean;
   /** Пусто, пока сервер ни разу не включали (токен рождается при первом включении). */
   token: string;
+  /** Pinned target profile ID (never dynamically follows active desktop window profile). */
+  profileId: string;
+  /** Pre-approved webhook domains / URL prefixes (empty = webhooks disabled). */
+  webhookAllowlist: string[];
+  /** Whether an HMAC-SHA256 webhook signing secret is configured. */
+  hasWebhookSecret: boolean;
+  /** Capability scopes granted to API Bearer token callers. */
+  scopes: ApiTokenScopes;
   status: ApiServerStatus;
 }
 
@@ -41,10 +52,24 @@ export function readApiServerSettings(): ApiServerSettings {
   return {
     enabled: store.get('apiServerEnabled') ?? false,
     port: store.get('apiServerPort') ?? DEFAULT_API_SERVER_PORT,
-    lan: store.get('apiServerLan') ?? false,
+    // Unencrypted LAN bind (0.0.0.0) is disabled; always bind strictly to 127.0.0.1.
+    lan: false,
     token: store.get('apiServerToken') ?? '',
+    profileId: store.get('apiServerProfileId') ?? '',
+    webhookAllowlist: store.get('apiServerWebhookAllowlist') ?? [],
+    hasWebhookSecret: !!store.get('apiServerWebhookSecret'),
+    scopes: resolveApiTokenScopes(store.get('apiServerScopes')),
     status: { running: !!server?.listening, error: lastError },
   };
+}
+
+/** Pin the Local HTTP API to the active profile if no pinned profile is set yet. */
+export function ensureApiServerPinnedProfile(): string {
+  const existing = store.get('apiServerProfileId');
+  if (existing) return existing;
+  const active = getActiveProfileId();
+  store.set('apiServerProfileId', active);
+  return active;
 }
 
 /** Выдать токен, если его ещё нет (первое включение); forceNew — перевыпуск (Regenerate). */
@@ -56,21 +81,20 @@ export function ensureApiServerToken(forceNew = false): string {
   return token;
 }
 
-function start(port: number, lan: boolean): Promise<void> {
+function start(port: number): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const s = createServer(handleApiRequest);
     s.on('error', (e) => {
-      // До listening — ошибка старта (reject ловит applyApiServerSettings); после — рантайм
-      // (reject становится no-op). В обоих случаях текст — в статус, сервер считаем мёртвым.
       lastError = e instanceof Error ? e.message : String(e);
       console.error('[ApiServer] server error:', lastError);
       if (server === s) server = null;
       reject(e);
     });
-    s.listen(port, lan ? '0.0.0.0' : '127.0.0.1', () => {
+    // Strictly bind loopback only (127.0.0.1) — never expose plaintext HTTP over 0.0.0.0.
+    s.listen(port, '127.0.0.1', () => {
       server = s;
       lastError = null;
-      console.log(`[ApiServer] listening on ${lan ? '0.0.0.0' : '127.0.0.1'}:${port}`);
+      console.log(`[ApiServer] listening on 127.0.0.1:${port}`);
       resolve();
     });
   });
@@ -103,11 +127,12 @@ export function stopApiServer(): Promise<void> {
 
 /** Применить сохранённые настройки (старт/стоп/рестарт). Ошибки — в статус, не наружу. */
 export async function applyApiServerSettings(): Promise<ApiServerStatus> {
-  const { enabled, port, lan } = readApiServerSettings();
+  const { enabled, port } = readApiServerSettings();
   await stopApiServer();
   if (enabled) {
+    ensureApiServerPinnedProfile();
     try {
-      await start(port, lan);
+      await start(port);
     } catch {
       // текст уже в lastError (обработчик 'error')
     }

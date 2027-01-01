@@ -34,6 +34,8 @@
 // модель получает пометку и вежливо отвечает.
 
 import { nativeImage } from 'electron';
+import { store } from '../store';
+import { getActiveProfileId } from '../profiles/registry';
 import { transcribe } from '../ai/stt';
 import { encodeImageForVision } from '../agent/tools/native/vision-stash';
 import {
@@ -523,6 +525,15 @@ async function runTurn(turn: QueuedTurn): Promise<void> {
     console.warn(`[Watch] "${target.id}" no incoming router — message dropped`);
     return;
   }
+  // Enforce pinned targetProfileId so switching desktop windows to another profile NEVER
+  // exposes that profile's memory, files, or keys to inbound messenger chats.
+  const activeProfile = getActiveProfileId();
+  if (target.targetProfileId && target.targetProfileId !== activeProfile) {
+    console.warn(
+      `[Watch] "${target.id}" is pinned to profile "${target.targetProfileId}" (active: "${activeProfile}") — message ignored`,
+    );
+    return;
+  }
   console.log(
     `[Watch] "${target.id}" turn for chat ${chatId} (from ${m.senderId ?? '?'}): ` +
       `${m.text.slice(0, 80)}`,
@@ -556,15 +567,16 @@ async function runTurn(turn: QueuedTurn): Promise<void> {
     const { text: reply } = await route({
       text: `${m.raw ?? m.text}\n\n${notes}`,
       display,
-      // Матч системных команд (/new) — по ЧИСТОМУ тексту: display теперь несёт `[ник]`-префикс
-      // и для команды не годится.
       commandText: m.text,
       origin: target.id,
       channel: profile.channel,
-      // Озвучиваем ответы, если в настройках коннектора нет явного запрета.
       voiceOnInbound: target.watchPolicy?.voiceOnInbound !== false,
       allowCommands: ownerSender, // /new — только от владельца
-      ...(images.length > 0 ? { images } : {}), // фото хода (только при vision)
+      // Isolate non-owner / group chats from private desktop history & memory by default,
+      // and restrict external turns to explicitly configured externalSessionTools.
+      isolatedSession: !ownerSender,
+      allowedTools: ownerSender ? undefined : (store.get('externalSessionTools') ?? []),
+      ...(images.length > 0 ? { images } : {}),
     });
     if (reply) await sendReply(target, profile, ctx, chatId, reply);
   } finally {

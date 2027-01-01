@@ -118,7 +118,7 @@ const FRESH_TEXT_ONLY: TextOnlyProgress = {
   plan: 'go',
   model: '',
   supportsTools: true,
-  supportsVision: true,
+  supportsVision: false,
   subtitles: true,
 };
 

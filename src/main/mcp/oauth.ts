@@ -35,6 +35,12 @@ import {
 import { SITE_URL } from '../links';
 import { getWorkspaceDir } from '../paths';
 import {
+  decryptOAuthState,
+  encryptOAuthState,
+  type EncryptedOAuthState,
+} from '../security/store-secrets';
+import { validateExternalUrl } from '../security/url';
+import {
   DEFAULT_OAUTH_PAGE_LABELS,
   OAUTH_PAGE_CSP,
   renderOAuthPage,
@@ -65,21 +71,28 @@ interface OAuthConnectorState {
   authServerInfo?: OAuthAuthorizationServerInformation;
 }
 
-const oauthStore = new Store<{ connectors: Record<string, OAuthConnectorState> }>({
+const oauthStore = new Store<{
+  connectors: Record<string, EncryptedOAuthState | OAuthConnectorState>;
+}>({
   name: 'mcp-oauth',
   cwd: getWorkspaceDir(),
 });
 
 function readAllState(): Record<string, OAuthConnectorState> {
-  return oauthStore.get('connectors') ?? {};
+  const raw = oauthStore.get('connectors') ?? {};
+  const out: Record<string, OAuthConnectorState> = {};
+  for (const [id, state] of Object.entries(raw)) {
+    out[id] = decryptOAuthState<OAuthConnectorState>(state);
+  }
+  return out;
 }
 function readState(id: string): OAuthConnectorState {
   return readAllState()[id] ?? {};
 }
 function writeState(id: string, s: OAuthConnectorState): void {
-  const all = readAllState();
-  all[id] = s;
-  oauthStore.set('connectors', all);
+  const raw = { ...(oauthStore.get('connectors') ?? {}) };
+  raw[id] = encryptOAuthState(s);
+  oauthStore.set('connectors', raw);
 }
 function patchState(id: string, patch: Partial<OAuthConnectorState>): void {
   writeState(id, { ...readState(id), ...patch });
@@ -92,10 +105,10 @@ export function hasOAuthTokens(id: string): boolean {
 
 /** Очистить всё OAuth-состояние коннектора (logout / удаление). */
 export function clearOAuth(id: string): void {
-  const all = readAllState();
-  if (all[id]) {
-    delete all[id];
-    oauthStore.set('connectors', all);
+  const raw = { ...(oauthStore.get('connectors') ?? {}) };
+  if (raw[id]) {
+    delete raw[id];
+    oauthStore.set('connectors', raw);
   }
 }
 
@@ -191,7 +204,11 @@ class StoreOAuthProvider implements OAuthClientProvider {
       // помечаем как требующий повторного входа (юзер нажмёт Connect).
       throw new Error('Re-authorization required — open the connector and click Connect');
     }
-    void shell.openExternal(url.toString());
+    const check = validateExternalUrl(url.toString());
+    if (!check.ok) {
+      throw new Error(`Blocked invalid OAuth authorization URL: ${check.error}`);
+    }
+    void shell.openExternal(check.url);
   }
 
   invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier'): void {

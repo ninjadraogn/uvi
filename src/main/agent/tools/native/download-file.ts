@@ -20,6 +20,7 @@ import {
   nameFromUrl,
   resolveSaveDestination,
   sanitizeFileName,
+  saveBytesQuarantine,
   saveBytesUnique,
 } from './file-save';
 
@@ -153,10 +154,12 @@ export const downloadFileTool = defineTool({
       ) || 'download';
     if (!path.extname(fallback)) fallback += extFromMime(mime);
 
-    // --- запись общим слоем (Downloads/белый список/суффиксы) ---
+    // --- запись: изолированный quarantine по умолчанию, явный save_as — по белому списку ---
     const dest = resolveSaveDestination(save_as, fallback);
     if (!dest.ok) return { ok: false, error: dest.error };
-    const saved = await saveBytesUnique(dest.dir, dest.desired, bytes, signal);
+    const saved = dest.quarantine
+      ? await saveBytesQuarantine(dest.dir, dest.desired, bytes, signal)
+      : await saveBytesUnique(dest.dir, dest.desired, bytes, signal);
     if (!saved.ok) return saved;
     return {
       ok: true,

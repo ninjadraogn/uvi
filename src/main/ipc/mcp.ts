@@ -1,4 +1,4 @@
-import { BrowserWindow, dialog, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import {
   listResolvedConnectors,
   availablePresets,
@@ -9,6 +9,8 @@ import {
   updateConnector,
   removeConnector,
   setConnectorEnabled,
+  grantConnectorProfileAccess,
+  setConnectorTargetProfile,
   configurePreset,
   getPreset,
   getStoredConnectors,
@@ -36,6 +38,14 @@ import { isPresetAvailable, readTarballManifest } from '../mcp/stdio-runtime';
 import { runOAuthLogin, clearOAuth, cancelOAuthLogin, hasOAuthTokens } from '../mcp/oauth';
 import { sanitizeOAuthPageLabels } from '../mcp/oauth-page';
 import { clearFlagInOtherProfiles, flagUsageInOtherProfiles } from '../profiles/usage';
+import { getAgentFsRoots } from '../agent/fs-access';
+import { getMcpDisabledTools, setMcpToolEnabled } from '../agent/builtin-tools';
+import {
+  computeFileSha256,
+  isExactSemverVersion,
+  validateTarballLocation,
+} from '../security/mcp-integrity';
+import { validateRemoteMcpUrl } from '../security/url';
 
 // Домен mcp: связывает UI «Connectors» с настройками в workspace/mcp.json
 // и менеджером подключений. При изменении конфигурации refreshMcp обновляет
@@ -275,6 +285,7 @@ async function normalizeTarballSource(
   const raw = typeof d.packageTarball === 'string' ? d.packageTarball.trim() : '';
   if (!raw) {
     d.packageTarball = undefined;
+    d.tarballSha256 = undefined;
     return;
   }
   if (existing && existing.packageTarball === raw && existing.package) {
@@ -282,10 +293,38 @@ async function normalizeTarballSource(
     d.package = existing.package;
     return;
   }
-  const m = await readTarballManifest(raw);
-  d.packageTarball = raw;
+  const forbidden = [...getAgentFsRoots()];
+  try {
+    const dl = app.getPath('downloads');
+    if (dl) forbidden.push(dl);
+  } catch {
+    // ignore
+  }
+  const loc = await validateTarballLocation(raw, forbidden);
+  if (!loc.ok) throw new Error(loc.error);
+  const m = await readTarballManifest(loc.realPath);
+  const sha256 = await computeFileSha256(loc.realPath);
+  d.packageTarball = loc.realPath;
   d.package = m.name;
   d.packageVersion = undefined;
+  d.tarballSha256 = sha256;
+}
+
+function validateCustomTransportSecurity(d: Partial<StoredConnector>): void {
+  const transport = d.transport ?? (d.package || d.packageTarball || d.command ? 'stdio' : 'http');
+  if (transport === 'http' || transport === 'sse') {
+    if (d.url) {
+      const check = validateRemoteMcpUrl(d.url);
+      if (!check.ok) throw new Error(check.error);
+      d.url = check.url;
+    }
+  } else if (transport === 'stdio' && d.package && !d.packageTarball) {
+    if (!isExactSemverVersion(d.packageVersion)) {
+      throw new Error(
+        `Custom npm stdio package "${d.package}" must specify an exact pinned version (e.g. 1.2.3).`,
+      );
+    }
+  }
 }
 
 export function registerMcpHandlers(): void {
@@ -308,7 +347,8 @@ export function registerMcpHandlers(): void {
     if (!draft.name || typeof draft.name !== 'string') {
       return Promise.reject(new Error('Connector name is required'));
     }
-    await normalizeTarballSource(draft); // локальный тарбол → имя пакета из манифеста
+    await normalizeTarballSource(draft); // локальный тарбол → имя пакета из манифеста + SHA-256
+    validateCustomTransportSecurity(draft);
     addCustomConnector(draft);
     await refreshMcp();
     return buildList();
@@ -327,6 +367,7 @@ export function registerMcpHandlers(): void {
     }
     const safePatch = { ...(patch as Partial<StoredConnector>) };
     await normalizeTarballSource(safePatch, stored); // тарбол → имя из манифеста / явная очистка
+    validateCustomTransportSecurity({ ...stored, ...safePatch });
     updateConnector(id, safePatch);
     await refreshMcp();
     return buildList();
@@ -564,5 +605,55 @@ export function registerMcpHandlers(): void {
   ipcMain.handle('mcp:authStatus', async (_event, id: unknown): Promise<boolean | null> => {
     if (typeof id !== 'string') return null;
     return mcpAuthStatus(id);
+  });
+
+  // Per-tool MCP enable/disable toggles (Section 1.5)
+  ipcMain.handle('mcp:getDisabledTools', () => getMcpDisabledTools());
+  ipcMain.handle('mcp:setToolEnabled', (_event, toolName: unknown, enabled: unknown) => {
+    if (typeof toolName !== 'string' || !toolName.trim()) {
+      return Promise.reject(new Error('toolName must be a non-empty string'));
+    }
+    if (typeof enabled !== 'boolean') return Promise.reject(new Error('enabled must be a boolean'));
+    return setMcpToolEnabled(toolName.trim(), enabled);
+  });
+
+  // Explicitly approve updated local .tgz SHA-256 hash after manual inspection
+  ipcMain.handle('mcp:approveTarballHash', async (_event, id: unknown) => {
+    if (typeof id !== 'string') return Promise.reject(new Error('Connector id must be a string'));
+    const stored = getStoredConnectors().find((c) => c.id === id);
+    if (!stored?.packageTarball) {
+      return Promise.reject(new Error('Connector has no local tarball'));
+    }
+    const sha256 = await computeFileSha256(stored.packageTarball);
+    updateConnector(id, { tarballSha256: sha256 });
+    await refreshMcp();
+    return buildList();
+  });
+
+  // Explicitly reset pinned remote tool-definition hash after user inspects rug-pull change
+  ipcMain.handle('mcp:approveToolsHash', async (_event, id: unknown) => {
+    if (typeof id !== 'string') return Promise.reject(new Error('Connector id must be a string'));
+    updateConnector(id, { pinnedToolsHash: undefined });
+    await refreshMcp();
+    return buildList();
+  });
+
+  // Pin an inbound watch connector to a specific target profile ID
+  ipcMain.handle('mcp:setTargetProfile', async (_event, id: unknown, profileId: unknown) => {
+    if (typeof id !== 'string') return Promise.reject(new Error('Connector id must be a string'));
+    if (typeof profileId !== 'string' || !profileId.trim()) {
+      return Promise.reject(new Error('profileId must be a non-empty string'));
+    }
+    setConnectorTargetProfile(id, profileId.trim());
+    await refreshMcp();
+    return buildList();
+  });
+
+  // Explicitly grant the active profile permission to use an existing connector's credentials
+  ipcMain.handle('mcp:grantProfileAccess', async (_event, id: unknown) => {
+    if (typeof id !== 'string') return Promise.reject(new Error('Connector id must be a string'));
+    grantConnectorProfileAccess(id);
+    await refreshMcp();
+    return buildList();
   });
 }

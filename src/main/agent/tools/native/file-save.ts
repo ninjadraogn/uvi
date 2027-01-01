@@ -7,9 +7,9 @@
 // расширение из mime; запись только внутри белого списка (resolveWriteTarget) и БЕЗ перезаписей —
 // числовой суффикс «name (1).ext», flag 'wx' против TOCTOU-гонки (паттерн write_file).
 
-import { app } from 'electron';
 import { promises as fsp } from 'node:fs';
 import * as path from 'node:path';
+import { getWorkspaceDir } from '../../../paths';
 import { expandTilde, resolveWriteTarget } from '../../fs-access';
 
 /** Кап попыток подбора свободного имени («name (99).ext» — за глаза). */
@@ -80,25 +80,28 @@ export function nameFromUrl(u: URL): string | undefined {
   }
 }
 
-/** Системная папка Downloads — дефолт-назначение. null — не резолвится (экзотик-конфиги ОС). */
+/**
+ * Isolated quarantine download folder outside File Access roots.
+ * Prevents downloaded untrusted files from landing in Downloads / File Access folders.
+ */
+export function defaultQuarantineDownloadsDir(): string {
+  return path.join(getWorkspaceDir(), 'quarantine-downloads');
+}
+
+/** @deprecated Kept for compatibility; defaults to isolated quarantine folder. */
 export function defaultDownloadsDir(): string | null {
-  try {
-    return app.getPath('downloads');
-  } catch {
-    return null;
-  }
+  return defaultQuarantineDownloadsDir();
 }
 
 /** Результат выбора назначения: папка + желаемое имя (свободное имя подберёт saveBytesUnique). */
 export type SaveDestination =
-  | { ok: true; dir: string; desired: string }
+  | { ok: true; dir: string; desired: string; quarantine?: boolean }
   | { ok: false; error: string };
 
 /**
- * Куда писать: явный save_as (абсолютный путь / `~/…` / голое имя — в Downloads) либо
- * fallback-имя (выведенное вызывающим из заголовков/метаданных) в Downloads. Тильда
- * разворачивается ДО ветвления. Containment здесь НЕ проверяется —
- * это работа resolveWriteTarget внутри saveBytesUnique.
+ * Resolve save destination:
+ * - Explicit absolute or `~/…` path → validated against File Access allowlist (`quarantine: false`).
+ * - Bare filename or omitted → saved into isolated `<workspace>/quarantine-downloads` outside File Access.
  */
 export function resolveSaveDestination(
   saveAs: string | undefined,
@@ -108,16 +111,50 @@ export function resolveSaveDestination(
   if (explicit) {
     const expanded = expandTilde(explicit);
     if (path.isAbsolute(expanded)) {
-      return { ok: true, dir: path.dirname(expanded), desired: path.basename(expanded) };
+      return {
+        ok: true,
+        dir: path.dirname(expanded),
+        desired: path.basename(expanded),
+        quarantine: false,
+      };
     }
-    const d = defaultDownloadsDir();
-    if (!d) return { ok: false, error: 'No Downloads folder on this system — pass a full path.' };
-    const full = path.join(d, expanded);
-    return { ok: true, dir: path.dirname(full), desired: path.basename(full) };
+    const q = defaultQuarantineDownloadsDir();
+    const safeName = sanitizeFileName(expanded) || fallbackName;
+    return { ok: true, dir: q, desired: safeName, quarantine: true };
   }
-  const d = defaultDownloadsDir();
-  if (!d) return { ok: false, error: 'No Downloads folder on this system — pass a full path.' };
-  return { ok: true, dir: d, desired: fallbackName };
+  return {
+    ok: true,
+    dir: defaultQuarantineDownloadsDir(),
+    desired: fallbackName,
+    quarantine: true,
+  };
+}
+
+/**
+ * Save bytes atomically into the isolated quarantine folder (never overwrites existing files).
+ */
+export async function saveBytesQuarantine(
+  dir: string,
+  desired: string,
+  bytes: Uint8Array,
+  signal?: AbortSignal,
+): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+  await fsp.mkdir(dir, { recursive: true });
+  const realDir = await fsp.realpath(dir);
+  const safeBase = sanitizeFileName(desired) || 'download';
+  const nameParts = path.parse(safeBase);
+  for (let i = 0; i < MAX_NAME_TRIES; i++) {
+    const candidate = i === 0 ? safeBase : `${nameParts.name} (${i})${nameParts.ext}`;
+    const full = path.join(realDir, candidate);
+    try {
+      await fsp.writeFile(full, bytes, { flag: 'wx', signal });
+      return { ok: true, path: full };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === 'EEXIST') continue;
+      return { ok: false, error: 'Could not write the file to quarantine.' };
+    }
+  }
+  return { ok: false, error: 'Could not find a free file name (too many copies exist).' };
 }
 
 /**

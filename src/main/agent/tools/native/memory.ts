@@ -96,7 +96,7 @@ export const rememberTool = defineTool({
         'Optional short topic tags (e.g. "preferences", "work") to make the memory easier to find later.',
       ),
   }),
-  risk: 'safe',
+  risk: 'sensitive',
   speakLabel: 'Saving to memory',
   execute: async ({ text, tags }) => {
     const fact = text.replace(/\s+/g, ' ').trim();

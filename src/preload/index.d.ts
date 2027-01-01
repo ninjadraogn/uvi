@@ -1,4 +1,3 @@
-import { ElectronAPI } from '@electron-toolkit/preload';
 import type { ThemeApi } from './api/theme';
 import type { AvatarApi } from './api/avatar';
 import type { AvatarsApi } from './api/avatars';
@@ -31,7 +30,7 @@ import type { ProfilesApi } from './api/profiles';
 // расходятся — правка модуля сразу меняет тип на window.
 declare global {
   interface Window {
-    electron: ElectronAPI;
+    electron: Readonly<{ process: Readonly<{ platform: NodeJS.Platform }> }>;
     api: unknown;
     electronTheme: ThemeApi;
     electronAvatar: AvatarApi;
