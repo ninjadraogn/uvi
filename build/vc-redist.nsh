@@ -58,7 +58,7 @@
     uviInstallRuntime:
     !insertmacro uviInstallStatus "$(uviInstallingVc)"
     SetOutPath "$PLUGINSDIR"
-    File "${BUILD_RESOURCES_DIR}/VC_redist.x64.exe"
+    File "${BUILD_RESOURCES_DIR}\VC_redist.x64.exe"
     ClearErrors
     ExecWait '"$PLUGINSDIR\VC_redist.x64.exe" /install /quiet /norestart' $0
     ${If} ${Errors}
