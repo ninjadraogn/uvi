@@ -14,6 +14,7 @@ import type { ToolRisk } from '../agent/tools/registry';
 import {
   decryptConnectorSecrets,
   encryptConnectorSecrets,
+  hasPlaintextConnectorSecrets,
 } from '../security/store-secrets';
 import { isPresetAvailable } from './stdio-runtime';
 import { telegramWatch } from './watch/telegram';
@@ -609,6 +610,27 @@ export const PRESET_CATALOG: PresetCatalogEntry[] = [
     // Disallow arbitrary CLI arg overrides (prevents attaching --user-data-dir / --extension).
     editableArgs: false,
     editableEnv: false,
+    // Exclude network-interception (browser_route/browser_unroute/browser_route_list/browser_network_state_set)
+    // and arbitrary code execution (browser_run_code_unsafe) tools.
+    toolAllowlist: [
+      'browser_navigate',
+      'browser_navigate_back',
+      'browser_snapshot',
+      'browser_take_screenshot',
+      'browser_click',
+      'browser_type',
+      'browser_fill_form',
+      'browser_select_option',
+      'browser_hover',
+      'browser_drag',
+      'browser_press_key',
+      'browser_wait_for',
+      'browser_handle_dialog',
+      'browser_resize',
+      'browser_tabs',
+      'browser_close',
+      'browser_console_messages',
+    ],
     auth: 'none',
   },
   {
@@ -1082,6 +1104,14 @@ function writeConnectors(list: StoredConnector[]): void {
     'connectors',
     list.map((c) => encryptConnectorSecrets(c)),
   );
+}
+
+/** One-time startup migration: re-encrypt any legacy plaintext secrets in workspace/mcp.json. */
+export function migrateConnectorSecrets(): number {
+  const raw = store.get('connectors') ?? [];
+  if (!raw.some((c) => hasPlaintextConnectorSecrets(c))) return 0;
+  writeConnectors(raw.map((c) => decryptConnectorSecrets(c)));
+  return 1;
 }
 
 /** Все сохранённые коннекторы (как лежат). */

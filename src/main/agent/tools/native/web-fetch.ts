@@ -16,6 +16,7 @@ import { parseHTML } from 'linkedom';
 import { defineTool } from '../registry';
 import { AGENT_CONFIG as CFG } from '../../config';
 import { extractTitle, htmlToPlainText, normalizeWhitespace, truncate } from './search/shared';
+import { fetchPublicUrlSafe } from '../../../security/url';
 
 // Минимальный порог «статья найдена»: если readability дал меньше — считаем, что он
 // промахнулся (не-статья), и падаем на грубый strip всей страницы.
@@ -52,25 +53,22 @@ export const webFetchTool = defineTool({
   speakLabel: 'Reading the page',
   voiceNote: true, // внешнее/медленное действие — проговаривание
   execute: async ({ url }, { signal }) => {
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      return { ok: false, error: 'Invalid URL' };
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return { ok: false, error: 'Only http(s) URLs are allowed' };
-    }
-
-    let html: string;
-    try {
-      const res = await net.fetch(url, {
+    const fetched = await fetchPublicUrlSafe(
+      url,
+      {
         headers: {
           'User-Agent': BROWSER_UA,
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         },
         signal,
-      });
+      },
+      { fetchImpl: net.fetch },
+    );
+    if (!fetched.ok) return { ok: false, error: `Fetch failed: ${fetched.error}` };
+
+    let html: string;
+    try {
+      const res = fetched.response;
       if (!res.ok) return { ok: false, error: `Fetch failed: HTTP ${res.status}` };
       // Отсекаем бинарные/нечитаемые типы (pdf/изображения) — текста из них не извлечём.
       const contentType = res.headers.get('content-type') ?? '';
@@ -84,8 +82,14 @@ export const webFetchTool = defineTool({
 
     const { title, text } = extractReadable(html);
     if (!text) {
-      return { ok: true, url, title, content: '', note: 'No readable text found on the page.' };
+      return {
+        ok: true,
+        url: fetched.finalUrl,
+        title,
+        content: '',
+        note: 'No readable text found on the page.',
+      };
     }
-    return { ok: true, url, title, content: truncate(text, CFG.tools.web.pageChars) };
+    return { ok: true, url: fetched.finalUrl, title, content: truncate(text, CFG.tools.web.pageChars) };
   },
 });

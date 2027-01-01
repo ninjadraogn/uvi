@@ -59,6 +59,12 @@ interface ConnectorsState {
   signInCancel: () => Promise<void>;
   /** Живая проверка статуса входа (модалка на открытии + поллинг завершения). */
   authStatus: (id: string) => Promise<boolean | null>;
+  getDisabledTools: () => Promise<Record<string, boolean>>;
+  setToolEnabled: (toolName: string, enabled: boolean) => Promise<Record<string, boolean>>;
+  approveTarballHash: (id: string) => Promise<void>;
+  approveToolsHash: (id: string) => Promise<void>;
+  setTargetProfile: (id: string, profileId: string) => Promise<void>;
+  grantProfileAccess: (id: string) => Promise<void>;
 }
 
 export const useConnectorsStore = create<ConnectorsState>((set) => ({
@@ -97,4 +103,14 @@ export const useConnectorsStore = create<ConnectorsState>((set) => ({
   signIn: (id) => window.electronMcp.signIn(id),
   signInCancel: () => window.electronMcp.signInCancel(),
   authStatus: (id) => window.electronMcp.authStatus(id),
+  getDisabledTools: () => window.electronMcp.getDisabledTools(),
+  setToolEnabled: (toolName, enabled) => window.electronMcp.setToolEnabled(toolName, enabled),
+  approveTarballHash: async (id) =>
+    set({ connectors: await window.electronMcp.approveTarballHash(id) }),
+  approveToolsHash: async (id) =>
+    set({ connectors: await window.electronMcp.approveToolsHash(id) }),
+  setTargetProfile: async (id, profileId) =>
+    set({ connectors: await window.electronMcp.setTargetProfile(id, profileId) }),
+  grantProfileAccess: async (id) =>
+    set({ connectors: await window.electronMcp.grantProfileAccess(id) }),
 }));

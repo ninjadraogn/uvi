@@ -298,3 +298,109 @@ export function signWebhookPayload(secret: string, body: string): string {
   const digest = createHmac('sha256', secret).update(body, 'utf8').digest('hex');
   return `sha256=${digest}`;
 }
+
+export interface PublicFetchValidationOptions {
+  resolveHost?: HostResolver;
+}
+
+/**
+ * Validate a public URL for `web_fetch` / `download_file` against SSRF:
+ * - Only `http:` and `https:` without embedded credentials.
+ * - Blocks loopback/internal hostnames (`localhost`, `*.local`, `*.internal`, metadata).
+ * - Resolves DNS and rejects if ANY returned IP is loopback, RFC 1918, link-local,
+ *   cloud metadata (`169.254.169.254`), multicast, or reserved.
+ */
+export async function validatePublicFetchUrl(
+  rawUrl: string,
+  options?: PublicFetchValidationOptions,
+): Promise<WebhookValidationResult> {
+  const base = validateExternalUrl(rawUrl);
+  if (!base.ok) return base;
+  const parsed = new URL(base.url);
+
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (isBlockedHostname(host)) {
+    return { ok: false, error: 'Access to loopback or internal hostnames is blocked.' };
+  }
+  if (isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      return { ok: false, error: 'Access to private, loopback, or reserved IPs is blocked.' };
+    }
+    return { ok: true, url: parsed.toString(), resolvedIps: [host] };
+  }
+
+  const resolver = options?.resolveHost ?? defaultHostResolver;
+  let ips: string[];
+  try {
+    ips = await resolver(host);
+  } catch {
+    return { ok: false, error: 'Host could not be resolved.' };
+  }
+  if (!ips.length) {
+    return { ok: false, error: 'Host resolved to no addresses.' };
+  }
+  for (const ip of ips) {
+    if (isPrivateOrReservedIp(ip)) {
+      return {
+        ok: false,
+        error: `Host resolved to a private, loopback, or reserved IP (${ip}).`,
+      };
+    }
+  }
+  return { ok: true, url: parsed.toString(), resolvedIps: ips };
+}
+
+export interface SafePublicFetchOptions {
+  maxRedirects?: number;
+  resolveHost?: HostResolver;
+  fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
+}
+
+/**
+ * Fetch a public URL with SSRF protection on the initial URL AND every redirect hop
+ * (`redirect: 'manual'` + re-validation of each `Location` target).
+ */
+export async function fetchPublicUrlSafe(
+  rawUrl: string,
+  init: RequestInit = {},
+  options?: SafePublicFetchOptions,
+): Promise<{ ok: true; response: Response; finalUrl: string } | { ok: false; error: string }> {
+  const maxRedirects = options?.maxRedirects ?? 5;
+  const doFetch = options?.fetchImpl ?? fetch;
+  let currentUrl = rawUrl;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const check = await validatePublicFetchUrl(currentUrl, {
+      resolveHost: options?.resolveHost,
+    });
+    if (!check.ok) return { ok: false, error: check.error };
+
+    let res: Response;
+    try {
+      res = await doFetch(check.url, { ...init, redirect: 'manual' });
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        return { ok: false, error: `Redirect response (HTTP ${res.status}) missing Location header.` };
+      }
+      await res.body?.cancel().catch(() => undefined);
+      if (hop === maxRedirects) {
+        return { ok: false, error: `Too many redirects (limit ${maxRedirects}).` };
+      }
+      try {
+        currentUrl = new URL(location, check.url).toString();
+      } catch {
+        return { ok: false, error: 'Invalid redirect Location URL.' };
+      }
+      continue;
+    }
+
+    return { ok: true, response: res, finalUrl: check.url };
+  }
+
+  return { ok: false, error: 'Redirect loop exceeded limit.' };
+}

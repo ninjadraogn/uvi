@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { test } from 'node:test';
 
 import {
+  isAllowedRendererFileUrl,
   isWithinRoot,
   resolveCopyMoveDestWithinRoots,
   resolvePathWithinRoots,
@@ -13,12 +14,15 @@ import {
   type PathFsOps,
 } from '../src/main/security/path-containment';
 import {
+  fetchPublicUrlSafe,
   isPrivateOrReservedIp,
   signWebhookPayload,
   validateExternalUrl,
+  validatePublicFetchUrl,
   validateRemoteMcpUrl,
   validateWebhookUrl,
 } from '../src/main/security/url';
+import { pathToFileURL } from 'node:url';
 import {
   decryptSecret,
   encryptSecret,
@@ -33,6 +37,10 @@ import {
   encryptModulesSettings,
   encryptOAuthState,
   encryptSearchSettings,
+  migratePlaintextSecretsAtRest,
+  type ConnectorSecretFields,
+  type EncryptedOAuthState,
+  type OAuthStateLike,
 } from '../src/main/security/store-secrets';
 import { buildScrubbedEnv } from '../src/main/security/env';
 import {
@@ -634,4 +642,206 @@ test('open_app blocks shells/interpreters and open_path blocks executable/script
   }
   assert.equal(checkOpenPathAllowed('C:\\Users\\a\\report.pdf').ok, true);
   assert.equal(checkOpenPathAllowed('/tmp/notes.txt').ok, true);
+});
+
+// ---------------------------------------------------------------------------
+// 8. Production file: navigation containment, open_app path/interpreter blocks,
+//    public fetch SSRF + redirect re-validation, and startup secret migration
+// ---------------------------------------------------------------------------
+
+test('Production file: navigation only allows files strictly inside out/renderer', () => {
+  const rendererRoot = path.resolve(tmpdir(), 'uvi-app', 'out', 'renderer');
+  const validIndex = pathToFileURL(path.join(rendererRoot, 'index.html')).toString();
+  const validSub = pathToFileURL(path.join(rendererRoot, 'assets', 'app.html')).toString();
+  const outsideFile = pathToFileURL(path.resolve(tmpdir(), 'uvi-app', 'package.json')).toString();
+  const siblingPrefix = pathToFileURL(
+    path.resolve(tmpdir(), 'uvi-app', 'out', 'renderer-evil', 'index.html'),
+  ).toString();
+  const traversal = `${pathToFileURL(rendererRoot).toString()}/../../secret.txt`;
+
+  assert.equal(isAllowedRendererFileUrl(validIndex, rendererRoot), true);
+  assert.equal(isAllowedRendererFileUrl(validSub, rendererRoot), true);
+  assert.equal(isAllowedRendererFileUrl(outsideFile, rendererRoot), false);
+  assert.equal(isAllowedRendererFileUrl(siblingPrefix, rendererRoot), false);
+  assert.equal(isAllowedRendererFileUrl(traversal, rendererRoot), false);
+  assert.equal(isAllowedRendererFileUrl('https://example.com', rendererRoot), false);
+  assert.equal(isAllowedRendererFileUrl('javascript:alert(1)', rendererRoot), false);
+});
+
+test('open_app rejects path separators and expanded shell/interpreter/LOLBin list', () => {
+  const blockedTargets = [
+    'C:\\Windows\\System32\\notepad.exe',
+    '/usr/bin/firefox',
+    '.\\payload.exe',
+    '../calc.exe',
+    'python3.12',
+    'python3.11w',
+    'python3.12.exe',
+    'py',
+    'py.exe',
+    'py3',
+    'explorer',
+    'explorer.exe',
+    'conhost',
+    'forfiles',
+    'hh',
+    'mmc',
+    'alacritty',
+    'wezterm',
+    'kitty',
+    'git-bash',
+  ];
+  for (const target of blockedTargets) {
+    assert.equal(checkOpenAppAllowed(target).ok, false, `Expected "${target}" to be blocked`);
+  }
+  assert.equal(checkOpenAppAllowed('Spotify').ok, true);
+});
+
+test('validatePublicFetchUrl & fetchPublicUrlSafe block private targets and SSRF redirect hops', async () => {
+  const badDirect = await validatePublicFetchUrl('http://169.254.169.254/latest/meta-data/');
+  assert.equal(badDirect.ok, false);
+
+  const badDns = await validatePublicFetchUrl('https://internal.example.com/data', {
+    resolveHost: async () => ['192.168.1.50'],
+  });
+  assert.equal(badDns.ok, false);
+
+  // Public URL redirecting to cloud metadata IP must be blocked on the redirect hop!
+  const ssrfRedirect = await fetchPublicUrlSafe(
+    'https://public.example.com/start',
+    {},
+    {
+      resolveHost: async (host) =>
+        host === 'public.example.com' ? ['93.184.216.34'] : ['127.0.0.1'],
+      fetchImpl: async (url) => {
+        if (url === 'https://public.example.com/start') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+          });
+        }
+        return new Response('should not be reached', { status: 200 });
+      },
+    },
+  );
+  assert.equal(ssrfRedirect.ok, false);
+
+  // Public URL redirecting to another public URL succeeds
+  const safeRedirect = await fetchPublicUrlSafe(
+    'https://public.example.com/start',
+    {},
+    {
+      resolveHost: async () => ['93.184.216.34'],
+      fetchImpl: async (url) => {
+        if (url === 'https://public.example.com/start') {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://public.example.com/final' },
+          });
+        }
+        return new Response('hello public', { status: 200 });
+      },
+    },
+  );
+  assert.equal(safeRedirect.ok, true);
+  if (safeRedirect.ok) {
+    assert.equal(safeRedirect.finalUrl, 'https://public.example.com/final');
+    assert.equal(await safeRedirect.response.text(), 'hello public');
+  }
+});
+
+test('Startup secret migration re-encrypts legacy plaintext secrets once and is idempotent', (t) => {
+  setSecretCipherForTesting({
+    isAvailable: () => true,
+    encrypt: (plain: string) =>
+      Buffer.from([...Buffer.from(plain, 'utf8')].map((b) => b ^ 0x5a)).toString('base64'),
+    decrypt: (cipher: string) =>
+      Buffer.from([...Buffer.from(cipher, 'base64')].map((b) => b ^ 0x5a)).toString('utf8'),
+  });
+  t.after(() => setSecretCipherForTesting(null));
+
+  let rawApiToken: string | undefined = 'LEGACY_API_TOKEN_111';
+  let rawWebhookSecret: string | undefined = 'LEGACY_WH_SECRET_222';
+  let rawModules: Parameters<typeof encryptModulesSettings>[0] = {
+    stt: { providers: [], selectedId: null },
+    llm: {
+      providers: [
+        {
+          id: 'p1',
+          module: 'llm',
+          kind: 'openai',
+          name: 'OpenAI',
+          model: 'gpt-4o',
+          apiKey: 'LEGACY_LLM_KEY_333',
+        },
+      ],
+      selectedId: 'p1',
+    },
+    tts: { providers: [], selectedId: null },
+  };
+  let rawSearch: Parameters<typeof encryptSearchSettings>[0] = {
+    providers: [{ id: 's1', kind: 'brave', name: 'Brave', apiKey: 'LEGACY_SEARCH_KEY_444' }],
+    selectedId: 's1',
+  };
+  let rawConnectors: ConnectorSecretFields[] = [
+    { apiKey: 'LEGACY_MCP_KEY_555', env: { BOT_TOKEN: 'LEGACY_ENV_TOKEN_666' } },
+  ];
+  let rawOAuth: Record<string, OAuthStateLike | EncryptedOAuthState> = {
+    notion: { tokens: { access_token: 'LEGACY_OAUTH_TOKEN_777' }, codeVerifier: 'LEGACY_VER_888' },
+  };
+
+  const io = {
+    getRawApiToken: () => rawApiToken,
+    setEncryptedApiToken: (v: string) => {
+      rawApiToken = v;
+    },
+    getRawWebhookSecret: () => rawWebhookSecret,
+    setEncryptedWebhookSecret: (v: string) => {
+      rawWebhookSecret = v;
+    },
+    getRawModules: () => rawModules,
+    setEncryptedModules: (v: NonNullable<typeof rawModules>) => {
+      rawModules = v;
+    },
+    getRawSearch: () => rawSearch,
+    setEncryptedSearch: (v: NonNullable<typeof rawSearch>) => {
+      rawSearch = v;
+    },
+    getRawConnectors: () => rawConnectors,
+    setEncryptedConnectors: (v: ConnectorSecretFields[]) => {
+      rawConnectors = v;
+    },
+    getRawOAuth: () => rawOAuth,
+    setEncryptedOAuth: (v: Record<string, EncryptedOAuthState>) => {
+      rawOAuth = v;
+    },
+  };
+
+  const firstRun = migratePlaintextSecretsAtRest(io);
+  assert.equal(firstRun, 6, 'All 6 legacy plaintext stores should be migrated on first startup');
+
+  const serialized = JSON.stringify({
+    rawApiToken,
+    rawWebhookSecret,
+    rawModules,
+    rawSearch,
+    rawConnectors,
+    rawOAuth,
+  });
+  for (const legacy of [
+    'LEGACY_API_TOKEN_111',
+    'LEGACY_WH_SECRET_222',
+    'LEGACY_LLM_KEY_333',
+    'LEGACY_SEARCH_KEY_444',
+    'LEGACY_MCP_KEY_555',
+    'LEGACY_ENV_TOKEN_666',
+    'LEGACY_OAUTH_TOKEN_777',
+    'LEGACY_VER_888',
+  ]) {
+    assert.equal(serialized.includes(legacy), false, `Plaintext "${legacy}" remained after migration`);
+  }
+
+  // Second run must be a no-op (all secrets now have uvi-enc:v1: prefix)
+  const secondRun = migratePlaintextSecretsAtRest(io);
+  assert.equal(secondRun, 0, 'Migration must be idempotent on already-encrypted stores');
 });

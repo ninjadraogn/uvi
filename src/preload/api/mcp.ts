@@ -70,6 +70,8 @@ export interface ConnectorView {
   watchPolicy?: WatchPolicy;
   /** Платформенные тексты watch-секции (зеркало ipc/mcp.ts). */
   watchUi?: { ownerHint: string; chatPlaceholder: string; trustedNote?: string };
+  targetProfileId?: string;
+  needsProfileGrant?: boolean;
 }
 
 /** Черновик кастомного коннектора из формы (без id/presetId). */

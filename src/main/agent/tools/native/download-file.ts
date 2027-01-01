@@ -23,6 +23,7 @@ import {
   saveBytesQuarantine,
   saveBytesUnique,
 } from './file-save';
+import { fetchPublicUrlSafe } from '../../../security/url';
 
 /** Кап скачивания generic-файлов (100 МБ). */
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
@@ -98,29 +99,19 @@ export const downloadFileTool = defineTool({
   timeoutMs: DOWNLOAD_TIMEOUT_MS,
   voiceNote: true, // внешнее/медленное действие — проговаривание
   execute: async ({ url, save_as }, { signal }) => {
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      return { ok: false, error: 'Invalid URL' };
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return { ok: false, error: 'Only http(s) URLs are allowed' };
-    }
-
-    // --- скачивание (кап по Content-Length до тела + по факту в процессе) ---
-    let res: Response;
-    try {
-      res = await net.fetch(url, {
+    const fetched = await fetchPublicUrlSafe(
+      url,
+      {
         headers: { 'User-Agent': BROWSER_UA, Accept: '*/*' },
         signal,
-      });
-    } catch (e) {
-      return {
-        ok: false,
-        error: `Download failed: ${e instanceof Error ? e.message : String(e)}`,
-      };
+      },
+      { fetchImpl: net.fetch },
+    );
+    if (!fetched.ok) {
+      return { ok: false, error: `Download failed: ${fetched.error}` };
     }
+    const parsed = new URL(fetched.finalUrl);
+    const res = fetched.response;
     if (!res.ok) {
       // 403/анти-бот — частый случай границы «curl без логина»: подсказываем модели причину.
       const hint =

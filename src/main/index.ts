@@ -17,7 +17,10 @@ import { seedDefaultSkills } from './skills';
 import { initScheduler } from './scheduler';
 import { initMcp, closeMcp } from './mcp/manager';
 import { initApiServer } from './api-server';
-import { store } from './store';
+import { store, migrateStoreSecrets } from './store';
+import { migrateConnectorSecrets } from './mcp/config';
+import { migrateOAuthSecrets } from './mcp/oauth';
+import { syncGlobalPttHotkey, unregisterGlobalPttHotkey } from './ptt-hotkey';
 import { installCspHeaderGuard } from './security/electron-hardening';
 
 // Файловое логирование — первым делом, до whenReady и остальной
@@ -52,6 +55,17 @@ app.whenReady().then(() => {
   // в папке активного профиля, а оркестратор читает их уже при регистрации IPC. Первый
   // запуск создаёт профиль по умолчанию (старую установку переносит в него).
   ensureProfiles();
+
+  // One-time startup pass to re-encrypt any legacy plaintext secrets on disk via safeStorage.
+  try {
+    const migrated =
+      migrateStoreSecrets() + migrateConnectorSecrets() + migrateOAuthSecrets();
+    if (migrated > 0) {
+      console.info(`[Security] Migrated ${migrated} legacy plaintext secret store(s) to safeStorage`);
+    }
+  } catch (e) {
+    console.error('[Security] Secret migration failed (safeStorage unavailable?):', e);
+  }
 
   registerAllIpcHandlers();
 
@@ -121,16 +135,7 @@ app.whenReady().then(() => {
   initTray();
 
   // Global Push-to-Talk hotkey (opt-in so background voice does not require ALWAYS mode).
-  const globalPtt = store.get('globalPttHotkey')?.trim();
-  if (globalPtt) {
-    try {
-      globalShortcut.register(globalPtt, () => {
-        getMainWindow()?.webContents.send('tray:command', { type: 'pttTrigger' });
-      });
-    } catch (e) {
-      console.warn('[app] Failed to register global PTT hotkey:', e);
-    }
-  }
+  syncGlobalPttHotkey(store.get('globalPttHotkey'));
 
   // Миграционный мостик смены подписи macOS: в обычных релизах — no-op
   // (константа MIGRATION_DMG_URL = null), в миграционном — лог-строка «armed».
@@ -160,6 +165,7 @@ app.on('window-all-closed', () => {
 // пропускает настоящее закрытие (Quit из трея / Cmd+Q), а не прячет окно.
 app.on('before-quit', () => {
   markQuitting();
+  unregisterGlobalPttHotkey();
   globalShortcut.unregisterAll();
   void closeMcp();
 });

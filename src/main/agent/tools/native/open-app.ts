@@ -278,43 +278,17 @@ function pickStartApp(
 }
 
 /**
- * Прежний путь: `cmd /c start "" "<name>"` — `""` = заголовок окна (обязателен при
- * кавычках), `name` — дискретный аргумент (не часть собранной нами строки). Находит
- * программы из PATH и App Paths (notepad/chrome/calc). Окно cmd скрываем.
+ * Windows: Start Menu lookup → `explorer.exe shell:AppsFolder\<AppID>` (shell-free).
+ * The `cmd /c start` fallback has been removed for security: apps not in the Start Menu
+ * can only be launched directly via `spawnDetached` (`shell: false`) if explicitly
+ * present in `openAppAllowlist`.
  */
-function launchViaStart(name: string, signal: AbortSignal): Promise<LaunchResult> {
-  return new Promise((resolve) => {
-    execFile(
-      'cmd',
-      ['/c', 'start', '', name],
-      {
-        shell: false,
-        signal,
-        timeout: LAUNCHER_TIMEOUT_MS,
-        windowsHide: true,
-        env: buildScrubbedEnv(),
-      },
-      (err, _stdout, stderr) => {
-        if (err) {
-          const msg = (stderr || err.message || '').trim();
-          resolve({ ok: false, error: msg || `Could not start an application named "${name}".` });
-        } else {
-          resolve({ ok: true });
-        }
-      },
-    );
-  });
-}
-
-/**
- * Windows: меню «Пуск» → `explorer.exe shell:AppsFolder\<AppID>` (так Windows запускает
- * элементы «Пуска» — и обычные программы, и Store-приложения); иначе PATH/App Paths →
- * `cmd start`; нет нигде → честный отказ. Код возврата explorer ненадёжен (бывает 1 и при
- * успехе), поэтому его не ждём — AppID взят из системного списка, а не придуман моделью.
- */
-async function launchWindows(name: string, signal: AbortSignal): Promise<LaunchResult> {
+async function launchWindows(
+  name: string,
+  signal: AbortSignal,
+  allowlist?: string[],
+): Promise<LaunchResult> {
   const lookup = await lookupWindowsApp(name, signal);
-  // Stop во время поиска — ничего не запускаем.
   if (signal.aborted) return { ok: false, error: 'Cancelled.' };
 
   if (lookup) {
@@ -329,20 +303,18 @@ async function launchWindows(name: string, signal: AbortSignal): Promise<LaunchR
       if (err) return { ok: false, error: `Could not launch "${hit.app.name}": ${err.message}` };
       return { ok: true, launched: hit.app.name };
     }
-    if (!lookup.onPath && !lookup.appPaths) {
-      console.log(`[open_app] "${name}" not found in Start menu, PATH or App Paths`);
-      return {
-        ok: false,
-        error: `No application named "${name}" was found in the Start menu or on PATH. It may not be installed under this name — do not guess file paths; ask the user for the exact app name.`,
-      };
-    }
-    console.log(
-      `[open_app] "${name}" not in Start menu, found ${lookup.onPath ? 'on PATH' : 'in App Paths'}, launching via cmd start`,
-    );
-  } else {
-    console.log(`[open_app] "${name}": lookup unavailable, falling back to cmd start`);
   }
-  return launchViaStart(name, signal);
+
+  if (allowlist && allowlist.length > 0) {
+    const err = await spawnDetached(name, []);
+    if (!err) return { ok: true, launched: name };
+    return { ok: false, error: `Could not launch "${name}": ${err.message}` };
+  }
+
+  return {
+    ok: false,
+    error: `No Start Menu application named "${name}" was found. Add it to openAppAllowlist to allow direct launch without cmd.`,
+  };
 }
 
 // ------------------------------------------------------------------ Linux
@@ -392,7 +364,7 @@ export const openAppTool = defineTool({
         result = await launchMac(name, ctx.signal);
         break;
       case 'win32':
-        result = await launchWindows(name, ctx.signal);
+        result = await launchWindows(name, ctx.signal, store.get('openAppAllowlist'));
         break;
       case 'linux':
         result = await launchLinux(name);

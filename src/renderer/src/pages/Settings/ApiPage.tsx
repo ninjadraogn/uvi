@@ -3,15 +3,18 @@ import {
   Badge,
   Box,
   Button,
+  Checkbox,
   Code,
   CopyButton,
   Divider,
   Group,
   NumberInput,
   ScrollArea,
+  Select,
   Stack,
   Switch,
   Text,
+  Textarea,
   TextInput,
   Title,
   Tooltip,
@@ -45,11 +48,18 @@ function SettingsApiPage(): React.JSX.Element {
   const [state, setState] = useState<ApiServerState | null>(null);
   // Черновик порта — commit по blur/Enter (как имя wake word); невалидный откатывается.
   const [portDraft, setPortDraft] = useState<string | number>('');
+  const [profiles, setProfiles] = useState<{ value: string; label: string }[]>([]);
+  const [allowlistDraft, setAllowlistDraft] = useState('');
+  const [webhookSecretDraft, setWebhookSecretDraft] = useState('');
 
   useEffect(() => {
     void window.electronSettings.getApiServer().then((s) => {
       setState(s);
       setPortDraft(s.port);
+      setAllowlistDraft((s.webhookAllowlist ?? []).join('\n'));
+    });
+    void window.electronProfiles.list().then((list) => {
+      setProfiles(list.map((p) => ({ value: p.id, label: p.name })));
     });
   }, []);
 
@@ -59,6 +69,28 @@ function SettingsApiPage(): React.JSX.Element {
     const next = await window.electronSettings.setApiServer(patch);
     setState(next);
     setPortDraft(next.port);
+    setAllowlistDraft((next.webhookAllowlist ?? []).join('\n'));
+  };
+
+  const handleSaveAllowlist = async (): Promise<void> => {
+    const list = allowlistDraft
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await apply({ webhookAllowlist: list });
+  };
+
+  const handleSaveWebhookSecret = async (): Promise<void> => {
+    await apply({ webhookSecret: webhookSecretDraft.trim() });
+    setWebhookSecretDraft('');
+  };
+
+  const handleScopeToggle = async (
+    key: keyof ApiServerState['scopes'],
+    checked: boolean,
+  ): Promise<void> => {
+    if (!state) return;
+    await apply({ scopes: { ...state.scopes, [key]: checked } });
   };
 
   const handlePortCommit = async (): Promise<void> => {
@@ -145,6 +177,140 @@ function SettingsApiPage(): React.JSX.Element {
         <Text size="xs" c="dimmed">
           {t('api.lanWarning')}
         </Text>
+
+        <Stack gap="xs">
+          <Select
+            label="Pinned target profile"
+            description="API requests are routed strictly to this profile and never follow active window switches."
+            maw={320}
+            data={profiles}
+            value={state?.profileId || null}
+            disabled={!state || profiles.length === 0}
+            onChange={(v) => {
+              if (v) void apply({ profileId: v });
+            }}
+          />
+        </Stack>
+
+        <Stack gap="xs">
+          <Text size="sm" fw={500}>
+            Token capability scopes
+          </Text>
+          <Text size="xs" c="dimmed">
+            Least-privilege by default: enable only the capabilities external API callers need.
+          </Text>
+          <Stack gap={6}>
+            <Checkbox
+              label="Allow tools (external session allowlist)"
+              checked={state?.scopes.allowTools ?? false}
+              disabled={!state}
+              onChange={(e) => void handleScopeToggle('allowTools', e.currentTarget.checked)}
+            />
+            <Checkbox
+              label="Allow send_file back to API caller"
+              checked={state?.scopes.allowSendFile ?? false}
+              disabled={!state || !state.scopes.allowTools}
+              onChange={(e) => void handleScopeToggle('allowSendFile', e.currentTarget.checked)}
+            />
+            <Checkbox
+              label="Allow save_attachment"
+              checked={state?.scopes.allowSaveAttachment ?? false}
+              disabled={!state || !state.scopes.allowTools}
+              onChange={(e) =>
+                void handleScopeToggle('allowSaveAttachment', e.currentTarget.checked)
+              }
+            />
+            <Checkbox
+              label="Allow attachments on incoming API requests"
+              checked={state?.scopes.allowAttachments ?? false}
+              disabled={!state}
+              onChange={(e) => void handleScopeToggle('allowAttachments', e.currentTarget.checked)}
+            />
+            <Checkbox
+              label="Allow desktop voice playback (voice: true)"
+              checked={state?.scopes.allowVoice ?? false}
+              disabled={!state}
+              onChange={(e) => void handleScopeToggle('allowVoice', e.currentTarget.checked)}
+            />
+            <Checkbox
+              label="Allow session reset commands (/new)"
+              checked={state?.scopes.allowResetSession ?? false}
+              disabled={!state}
+              onChange={(e) => void handleScopeToggle('allowResetSession', e.currentTarget.checked)}
+            />
+          </Stack>
+        </Stack>
+
+        <Stack gap="xs">
+          <Textarea
+            label="Allowed webhook domains / URL prefixes"
+            description="One entry per line (e.g. hooks.example.com or https://hooks.example.com/uvi). Empty disables all per-request webhooks."
+            maw={480}
+            minRows={2}
+            autosize
+            value={allowlistDraft}
+            disabled={!state}
+            onChange={(e) => setAllowlistDraft(e.currentTarget.value)}
+            placeholder="hooks.example.com"
+          />
+          <Group gap="xs">
+            <Button
+              size="xs"
+              variant="default"
+              disabled={!state}
+              onClick={() => void handleSaveAllowlist()}
+            >
+              Save webhook allowlist
+            </Button>
+          </Group>
+        </Stack>
+
+        <Stack gap="xs">
+          <Group gap="xs" align="center">
+            <Text size="sm" fw={500}>
+              Webhook HMAC-SHA256 signing secret
+            </Text>
+            {state?.hasWebhookSecret && (
+              <Badge size="xs" color="teal" variant="light">
+                Configured
+              </Badge>
+            )}
+          </Group>
+          <Group gap="xs" align="center">
+            <TextInput
+              style={{ flex: 1 }}
+              maw={360}
+              type="password"
+              value={webhookSecretDraft}
+              disabled={!state}
+              onChange={(e) => setWebhookSecretDraft(e.currentTarget.value)}
+              placeholder={
+                state?.hasWebhookSecret
+                  ? 'Enter new secret to replace'
+                  : 'Optional secret for X-Uvi-Signature-256'
+              }
+            />
+            <Button
+              size="xs"
+              variant="default"
+              disabled={!state || !webhookSecretDraft.trim()}
+              onClick={() => void handleSaveWebhookSecret()}
+            >
+              Save secret
+            </Button>
+            {state?.hasWebhookSecret && (
+              <Button
+                size="xs"
+                variant="subtle"
+                color="red"
+                disabled={!state}
+                onClick={() => void apply({ webhookSecret: '' })}
+              >
+                Clear
+              </Button>
+            )}
+          </Group>
+        </Stack>
 
         <Stack gap="xs" style={{ opacity: state?.token ? 1 : 0.5 }}>
           <Text size="sm" fw={500}>

@@ -112,6 +112,23 @@ function ConnectorsPage(): React.JSX.Element {
   const signInCancel = useConnectorsStore((s) => s.signInCancel);
   const authStatus = useConnectorsStore((s) => s.authStatus);
   const setWatchPolicy = useConnectorsStore((s) => s.setWatchPolicy);
+  const getDisabledTools = useConnectorsStore((s) => s.getDisabledTools);
+  const setToolEnabled = useConnectorsStore((s) => s.setToolEnabled);
+  const approveTarballHash = useConnectorsStore((s) => s.approveTarballHash);
+  const approveToolsHash = useConnectorsStore((s) => s.approveToolsHash);
+  const setTargetProfile = useConnectorsStore((s) => s.setTargetProfile);
+  const grantProfileAccess = useConnectorsStore((s) => s.grantProfileAccess);
+
+  const [disabledMcpTools, setDisabledMcpTools] = useState<Record<string, boolean>>({});
+  const [profileOptions, setProfileOptions] = useState<{ value: string; label: string }[]>([]);
+  const [securityBusy, setSecurityBusy] = useState(false);
+
+  useEffect(() => {
+    void getDisabledTools().then(setDisabledMcpTools);
+    void window.electronProfiles.list().then((list) => {
+      setProfileOptions(list.map((p) => ({ value: p.id, label: p.name })));
+    });
+  }, [getDisabledTools]);
 
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>('all');
@@ -1088,6 +1105,129 @@ function ConnectorsPage(): React.JSX.Element {
                   </Button>
                 </Group>
               </Group>
+              {profileOptions.length > 0 && (
+                <Select
+                  label="Target profile"
+                  description="Inbound messages from this messenger only route when this pinned profile is active."
+                  data={profileOptions}
+                  value={editing.targetProfileId ?? null}
+                  disabled={securityBusy}
+                  onChange={(v) => {
+                    if (!v || !editing) return;
+                    setSecurityBusy(true);
+                    void setTargetProfile(editing.id, v).finally(() => setSecurityBusy(false));
+                  }}
+                />
+              )}
+            </Stack>
+          )}
+
+          {editing?.configured && editing.needsProfileGrant && (
+            <Alert color="yellow" variant="light" py="xs">
+              <Group justify="space-between" align="center" wrap="nowrap" gap="xs">
+                <Text size="xs">
+                  This connector holds credentials scoped to another profile. Grant explicit access
+                  before enabling it here.
+                </Text>
+                <Button
+                  size="xs"
+                  variant="filled"
+                  color="yellow"
+                  loading={securityBusy}
+                  onClick={() => {
+                    setSecurityBusy(true);
+                    void grantProfileAccess(editing.id)
+                      .then(() => setFormError(null))
+                      .catch((e) => setFormError(e instanceof Error ? e.message : String(e)))
+                      .finally(() => setSecurityBusy(false));
+                  }}
+                  style={{ flexShrink: 0 }}
+                >
+                  Grant profile access
+                </Button>
+              </Group>
+            </Alert>
+          )}
+
+          {editing?.configured &&
+            editing.packageTarball &&
+            editing.error &&
+            /changed on disk|SHA-256/i.test(editing.error) && (
+              <Alert color="orange" variant="light" py="xs">
+                <Group justify="space-between" align="center" wrap="nowrap" gap="xs">
+                  <Text size="xs">
+                    Local .tgz tarball hash changed on disk. Inspect the file before approving.
+                  </Text>
+                  <Button
+                    size="xs"
+                    color="orange"
+                    loading={securityBusy}
+                    onClick={() => {
+                      setSecurityBusy(true);
+                      void approveTarballHash(editing.id)
+                        .then(() => setFormError(null))
+                        .catch((e) => setFormError(e instanceof Error ? e.message : String(e)))
+                        .finally(() => setSecurityBusy(false));
+                    }}
+                    style={{ flexShrink: 0 }}
+                  >
+                    Re-approve .tgz hash
+                  </Button>
+                </Group>
+              </Alert>
+            )}
+
+          {editing?.configured &&
+            (editing.transport === 'http' || editing.transport === 'sse') &&
+            editing.error &&
+            /rug-pull|modified its tool definitions/i.test(editing.error) && (
+              <Alert color="orange" variant="light" py="xs">
+                <Group justify="space-between" align="center" wrap="nowrap" gap="xs">
+                  <Text size="xs">
+                    Remote MCP server modified its tool definitions. Review changes before
+                    re-approving.
+                  </Text>
+                  <Button
+                    size="xs"
+                    color="orange"
+                    loading={securityBusy}
+                    onClick={() => {
+                      setSecurityBusy(true);
+                      void approveToolsHash(editing.id)
+                        .then(() => setFormError(null))
+                        .catch((e) => setFormError(e instanceof Error ? e.message : String(e)))
+                        .finally(() => setSecurityBusy(false));
+                    }}
+                    style={{ flexShrink: 0 }}
+                  >
+                    Re-approve tools hash
+                  </Button>
+                </Group>
+              </Alert>
+            )}
+
+          {editing?.configured && editing.toolNames.length > 0 && (
+            <Stack gap="xs">
+              <Text size="sm" fw={500}>
+                MCP Tools ({editing.toolNames.length})
+              </Text>
+              <Text size="xs" c="dimmed">
+                Toggle individual tools exposed by this connector.
+              </Text>
+              <Stack gap={4}>
+                {editing.toolNames.map((toolName) => (
+                  <Switch
+                    key={toolName}
+                    size="xs"
+                    label={toolName}
+                    checked={disabledMcpTools[toolName] !== true}
+                    onChange={(e) => {
+                      const nextEnabled = e.currentTarget.checked;
+                      void setToolEnabled(toolName, nextEnabled).then(setDisabledMcpTools);
+                    }}
+                  />
+                ))}
+              </Stack>
             </Stack>
           )}
 

@@ -43,6 +43,7 @@ import {
 import { getAnalyticsEnabled, setAnalyticsEnabled } from '../analytics';
 import { getActiveProfileId } from '../profiles/registry';
 import { getMainWindow } from '../window';
+import { syncGlobalPttHotkey } from '../ptt-hotkey';
 import { notifyAnimationSettings } from './companion';
 
 // IPC пользовательских настроек приложения (домен `settings:`), хранящихся в
@@ -455,7 +456,10 @@ export function registerSettingsHandlers(): void {
       if (typeof globalPttHotkey !== 'string') {
         return Promise.reject(new Error('globalPttHotkey must be a string'));
       }
-      store.set('globalPttHotkey', globalPttHotkey.trim());
+      const trimmed = globalPttHotkey.trim();
+      store.set('globalPttHotkey', trimmed);
+      // Apply immediately without requiring an app restart.
+      syncGlobalPttHotkey(trimmed);
     }
     return {
       quitOnWindowClose: store.get('quitOnWindowClose') === true,

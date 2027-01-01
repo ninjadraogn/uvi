@@ -37,6 +37,7 @@ import { getWorkspaceDir } from '../paths';
 import {
   decryptOAuthState,
   encryptOAuthState,
+  hasPlaintextOAuthSecrets,
   type EncryptedOAuthState,
 } from '../security/store-secrets';
 import { validateExternalUrl } from '../security/url';
@@ -110,6 +111,18 @@ export function clearOAuth(id: string): void {
     delete raw[id];
     oauthStore.set('connectors', raw);
   }
+}
+
+/** One-time startup migration: re-encrypt any legacy plaintext OAuth state in workspace/mcp-oauth.json. */
+export function migrateOAuthSecrets(): number {
+  const raw = oauthStore.get('connectors') ?? {};
+  if (!Object.values(raw).some((s) => hasPlaintextOAuthSecrets(s))) return 0;
+  const out: Record<string, EncryptedOAuthState> = {};
+  for (const [id, st] of Object.entries(raw)) {
+    out[id] = encryptOAuthState(decryptOAuthState(st));
+  }
+  oauthStore.set('connectors', out);
+  return 1;
 }
 
 // --- провайдер ---

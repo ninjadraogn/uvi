@@ -6,6 +6,7 @@
 import { promises as fsp } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const DEFAULT_CASE_INSENSITIVE = process.platform === 'win32' || process.platform === 'darwin';
 
@@ -43,6 +44,27 @@ export function isWithinRoot(
   if (rel === '..' || rel.startsWith('..' + path.sep) || rel.startsWith('../')) return false;
   if (path.isAbsolute(rel)) return false;
   return true;
+}
+
+/**
+ * Verify that a `file:` navigation URL resolves strictly inside the packaged renderer
+ * directory (`<appPath>/out/renderer`). Prevents renderer navigation to arbitrary local files.
+ */
+export function isAllowedRendererFileUrl(targetUrl: string, rendererRoot: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'file:') return false;
+  let filePath: string;
+  try {
+    filePath = fileURLToPath(parsed);
+  } catch {
+    return false;
+  }
+  return isWithinRoot(rendererRoot, filePath);
 }
 
 export function expandTildePath(p: string): string {

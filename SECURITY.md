@@ -33,16 +33,24 @@ within 7 days.
 - **Safe-by-Default Profiles:** New profiles start with `Ask every time`, an empty `File access`
   allowlist, high-impact built-in tools disabled, and `supportsVision: false`.
 - **Tool Hardening:** `open_url`, `remember`, `update_user` (with diff preview) are `sensitive`;
-  `schedule_task` is `dangerous`. `open_app` blocks shells/interpreters; `open_path` blocks
-  executables/scripts/shortcuts; `download_file` defaults to an isolated quarantine folder
-  outside `File access`.
+  `schedule_task` is `dangerous`. `open_app` rejects path separators, blocks shells/interpreters
+  (including versioned Python/terminal launchers), and removes the `cmd /c start` fallback;
+  `open_path` blocks executables/scripts/shortcuts; `web_fetch` and `download_file` validate
+  public DNS resolution on the initial URL and every redirect hop to prevent SSRF;
+  `download_file` defaults to an isolated quarantine folder outside `File access`.
 - **Local HTTP API:** Strictly loopback-only (`127.0.0.1`), constant-time Bearer auth before
   body parsing, strict cross-origin/CORS rejection, rate limiting, pinned target `profileId`,
   least-privilege token scopes, client-disconnect `AbortController` cancellation, approval
   auto-deny on timeout, and SSRF-protected allowlisted webhooks with redirect blocking and
   optional HMAC-SHA256 signing.
-- **MCP Hardening:** Scrubbed child `env`, `--ignore-scripts`, exact semver pinning for custom
-  npm packages, SHA-256 `.tgz` integrity lock & dropzone exclusion, HTTPS-only remote MCP
-  with tool-definition rug-pull hash pinning, per-tool MCP toggles, isolated Playwright
-  execution blocking local/LAN/`file://` origins, and per-profile credential scoping.
+- **MCP & Playwright Hardening:** Scrubbed child `env`, `--ignore-scripts`, exact semver pinning
+  for custom npm packages, SHA-256 `.tgz` integrity lock & dropzone exclusion, HTTPS-only remote
+  MCP with tool-definition rug-pull hash pinning, per-tool MCP toggles, per-profile credential
+  scoping, and isolated Playwright execution (`--isolated`, `--blocked-origins` blocking local,
+  RFC 1918, link-local, `file://`, and `chrome://`, `editableArgs: false`, and a `toolAllowlist`
+  excluding `browser_route` / network-interception and `browser_run_code_unsafe` tools).
+  > **Playwright `--blocked-origins` note:** In `@playwright/mcp`, `--blocked-origins` filters
+  > direct navigations and subresource requests against the configured origins, but **does not
+  > block HTTP 3xx redirects** from an allowed public origin to an internal/private origin. Keep
+  > Playwright approval prompts enabled when browsing untrusted sites.
 - **Build Hygiene:** GA4 telemetry and automatic update feeds are permanently disabled.

@@ -9,7 +9,10 @@ import {
   decryptSearchSettings,
   encryptModulesSettings,
   encryptSearchSettings,
+  hasPlaintextModulesSecrets,
+  hasPlaintextSearchSecrets,
 } from './security/store-secrets';
+import { isEncryptedSecret } from './security/secrets';
 
 export type ThemePreference = 'light' | 'dark' | 'auto';
 
@@ -464,4 +467,34 @@ export const store = {
  */
 export function profileSettingsAt(dir: string): Store<ProfileSettings> {
   return new Store<ProfileSettings>({ cwd: dir });
+}
+
+/**
+ * One-time startup migration: re-encrypt any legacy plaintext secrets in workspace/config.json
+ * and active profile config.json via safeStorage.
+ */
+export function migrateStoreSecrets(): number {
+  let count = 0;
+  const rawToken = appStore.get('apiServerToken');
+  if (typeof rawToken === 'string' && rawToken.length > 0 && !isEncryptedSecret(rawToken)) {
+    appStore.set('apiServerToken', encryptOptionalSecret(rawToken));
+    count++;
+  }
+  const rawWh = appStore.get('apiServerWebhookSecret');
+  if (typeof rawWh === 'string' && rawWh.length > 0 && !isEncryptedSecret(rawWh)) {
+    appStore.set('apiServerWebhookSecret', encryptOptionalSecret(rawWh));
+    count++;
+  }
+  const ps = activeProfileStore();
+  const rawModules = ps.get('modules');
+  if (rawModules && hasPlaintextModulesSecrets(rawModules)) {
+    ps.set('modules', encryptModulesSettings(rawModules));
+    count++;
+  }
+  const rawSearch = ps.get('search');
+  if (rawSearch && hasPlaintextSearchSecrets(rawSearch)) {
+    ps.set('search', encryptSearchSettings(rawSearch));
+    count++;
+  }
+  return count;
 }

@@ -56,6 +56,28 @@ const BLOCKED_APP_NAMES = new Set([
   'python.exe',
   'python3',
   'pythonw',
+  'py',
+  'py.exe',
+  'explorer',
+  'explorer.exe',
+  'conhost',
+  'conhost.exe',
+  'forfiles',
+  'forfiles.exe',
+  'hh',
+  'hh.exe',
+  'mmc',
+  'mmc.exe',
+  'alacritty',
+  'alacritty.exe',
+  'wezterm',
+  'wezterm.exe',
+  'wezterm-gui',
+  'wezterm-gui.exe',
+  'kitty',
+  'kitty.exe',
+  'git-bash',
+  'git-bash.exe',
   'node',
   'node.exe',
   'perl',
@@ -120,11 +142,24 @@ const BLOCKED_EXTENSIONS = new Set([
   '.pl',
 ]);
 
+/** Regex patterns matching versioned interpreters (e.g. python3.12, python3.11w, py3). */
+const BLOCKED_APP_PATTERNS: readonly RegExp[] = [
+  /^python[\d.]*w?$/i,
+  /^py[\d.]*$/i,
+];
+
 export function checkOpenAppAllowed(
   rawName: string,
   allowlist?: string[],
 ): { ok: true } | { ok: false; error: string } {
   const trimmed = rawName.trim();
+  // Reject any path separators so arbitrary .exe/binary paths cannot be passed to open_app.
+  if (trimmed.includes('/') || trimmed.includes('\\')) {
+    return {
+      ok: false,
+      error: 'Application names must not contain path separators ("/" or "\\").',
+    };
+  }
   const base = path.basename(trimmed).toLowerCase();
   const withoutExe = base.endsWith('.exe') ? base.slice(0, -4) : base;
   const ext = path.extname(base);
@@ -132,7 +167,8 @@ export function checkOpenAppAllowed(
   if (
     BLOCKED_APP_NAMES.has(trimmed.toLowerCase()) ||
     BLOCKED_APP_NAMES.has(base) ||
-    BLOCKED_APP_NAMES.has(withoutExe)
+    BLOCKED_APP_NAMES.has(withoutExe) ||
+    BLOCKED_APP_PATTERNS.some((re) => re.test(withoutExe))
   ) {
     return {
       ok: false,

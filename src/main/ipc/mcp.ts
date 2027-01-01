@@ -38,6 +38,7 @@ import { isPresetAvailable, readTarballManifest } from '../mcp/stdio-runtime';
 import { runOAuthLogin, clearOAuth, cancelOAuthLogin, hasOAuthTokens } from '../mcp/oauth';
 import { sanitizeOAuthPageLabels } from '../mcp/oauth-page';
 import { clearFlagInOtherProfiles, flagUsageInOtherProfiles } from '../profiles/usage';
+import { getActiveProfileId } from '../profiles/registry';
 import { getAgentFsRoots } from '../agent/fs-access';
 import { getMcpDisabledTools, setMcpToolEnabled } from '../agent/builtin-tools';
 import {
@@ -113,6 +114,10 @@ export interface ConnectorView {
   watchPolicy?: WatchPolicy;
   /** Платформенные тексты watch-секции — plain-строки из WatchProfile.ui. */
   watchUi?: { ownerHint: string; chatPlaceholder: string; trustedNote?: string };
+  /** Pinned target profile ID for watch connectors. */
+  targetProfileId?: string;
+  /** True when this connector holds credentials scoped to other profiles and needs explicit grant. */
+  needsProfileGrant?: boolean;
 }
 
 /** Результат проверки подключения (Test). */
@@ -125,6 +130,17 @@ function toView(c: ResolvedConnector, usage: Map<string, string[]>): ConnectorVi
   // берёт их из каталога.
   const editableArgs = c.source === 'custom' || !!c.editableArgs;
   const editableEnv = c.source === 'custom' || !!c.editableEnv;
+  const activeProfile = getActiveProfileId();
+  const hasSecrets = !!(
+    c.apiKey ||
+    c.oauthClientSecret ||
+    (c.env && Object.values(c.env).some((v) => v.trim().length > 0))
+  );
+  const needsProfileGrant =
+    hasSecrets &&
+    Array.isArray(c.allowedProfileIds) &&
+    c.allowedProfileIds.length > 0 &&
+    !c.allowedProfileIds.includes(activeProfile);
   return {
     id: c.id,
     source: c.source,
@@ -156,6 +172,8 @@ function toView(c: ResolvedConnector, usage: Map<string, string[]>): ConnectorVi
     watch: !!c.watch,
     watchPolicy: c.watch ? c.watchPolicy : undefined,
     watchUi: c.watch?.ui,
+    targetProfileId: c.targetProfileId,
+    needsProfileGrant,
   };
 }
 

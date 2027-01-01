@@ -11,6 +11,7 @@ import {
   encryptOptionalSecret,
   encryptSecretJson,
   encryptSecretRecord,
+  isEncryptedSecret,
 } from './secrets';
 
 function mapModuleProviders(
@@ -149,4 +150,110 @@ export function decryptOAuthState<T extends OAuthStateLike>(raw: OAuthStateLike)
     ...(raw.state !== undefined ? { state: raw.state } : {}),
     ...(raw.authServerInfo !== undefined ? { authServerInfo: raw.authServerInfo } : {}),
   } as T;
+}
+
+function isPlaintextSecret(value: unknown): boolean {
+  return typeof value === 'string' && value.length > 0 && !isEncryptedSecret(value);
+}
+
+export function hasPlaintextModulesSecrets(settings: ModulesSettings | undefined): boolean {
+  if (!settings) return false;
+  for (const mod of [settings.stt, settings.llm, settings.tts]) {
+    for (const p of mod?.providers ?? []) {
+      if ('apiKey' in p && isPlaintextSecret(p.apiKey)) return true;
+    }
+  }
+  return false;
+}
+
+export function hasPlaintextSearchSecrets(settings: SearchSettings | undefined): boolean {
+  if (!settings) return false;
+  for (const p of settings.providers ?? []) {
+    if ('apiKey' in p && isPlaintextSecret(p.apiKey)) return true;
+  }
+  return false;
+}
+
+export function hasPlaintextConnectorSecrets(connector: ConnectorSecretFields): boolean {
+  if (isPlaintextSecret(connector.apiKey)) return true;
+  if (isPlaintextSecret(connector.oauthClientSecret)) return true;
+  if (connector.env) {
+    for (const v of Object.values(connector.env)) {
+      if (isPlaintextSecret(v)) return true;
+    }
+  }
+  return false;
+}
+
+export function hasPlaintextOAuthSecrets(raw: OAuthStateLike | undefined): boolean {
+  if (!raw) return false;
+  if (raw.tokens !== undefined && !isEncryptedSecret(raw.tokens)) return true;
+  if (isPlaintextSecret(raw.codeVerifier)) return true;
+  if (raw.clientInformation !== undefined && !isEncryptedSecret(raw.clientInformation)) return true;
+  return false;
+}
+
+export interface SecretMigrationIO {
+  getRawApiToken: () => string | undefined;
+  setEncryptedApiToken: (v: string) => void;
+  getRawWebhookSecret: () => string | undefined;
+  setEncryptedWebhookSecret: (v: string) => void;
+  getRawModules: () => ModulesSettings | undefined;
+  setEncryptedModules: (v: ModulesSettings) => void;
+  getRawSearch: () => SearchSettings | undefined;
+  setEncryptedSearch: (v: SearchSettings) => void;
+  getRawConnectors: () => ConnectorSecretFields[];
+  setEncryptedConnectors: (v: ConnectorSecretFields[]) => void;
+  getRawOAuth: () => Record<string, OAuthStateLike>;
+  setEncryptedOAuth: (v: Record<string, EncryptedOAuthState>) => void;
+}
+
+/**
+ * One-time startup migration: scans raw on-disk config/MCP/OAuth stores and re-encrypts
+ * any non-empty secret lacking the `uvi-enc:v1:` prefix. Returns the count of migrated stores.
+ */
+export function migratePlaintextSecretsAtRest(io: SecretMigrationIO): number {
+  let migrated = 0;
+
+  const rawToken = io.getRawApiToken();
+  if (isPlaintextSecret(rawToken)) {
+    io.setEncryptedApiToken(encryptOptionalSecret(rawToken)!);
+    migrated++;
+  }
+
+  const rawWh = io.getRawWebhookSecret();
+  if (isPlaintextSecret(rawWh)) {
+    io.setEncryptedWebhookSecret(encryptOptionalSecret(rawWh)!);
+    migrated++;
+  }
+
+  const rawModules = io.getRawModules();
+  if (rawModules && hasPlaintextModulesSecrets(rawModules)) {
+    io.setEncryptedModules(encryptModulesSettings(rawModules)!);
+    migrated++;
+  }
+
+  const rawSearch = io.getRawSearch();
+  if (rawSearch && hasPlaintextSearchSecrets(rawSearch)) {
+    io.setEncryptedSearch(encryptSearchSettings(rawSearch)!);
+    migrated++;
+  }
+
+  const rawConnectors = io.getRawConnectors();
+  if (rawConnectors.some((c) => hasPlaintextConnectorSecrets(c))) {
+    io.setEncryptedConnectors(rawConnectors.map((c) => encryptConnectorSecrets(c)));
+    migrated++;
+  }
+
+  const rawOAuth = io.getRawOAuth();
+  if (Object.values(rawOAuth).some((s) => hasPlaintextOAuthSecrets(s))) {
+    const encrypted: Record<string, EncryptedOAuthState> = {};
+    for (const [id, st] of Object.entries(rawOAuth)) {
+      encrypted[id] = encryptOAuthState(decryptOAuthState(st));
+    }
+    io.setEncryptedOAuth(encrypted);
+    migrated++;
+  }
+
+  return migrated;
 }

@@ -2,8 +2,10 @@
 // ELECTRON WINDOW HARDENING — webPreferences, navigation, popups, CSP
 // ============================================
 
-import { shell, type BrowserWindow, type Session } from 'electron';
+import { app, shell, type BrowserWindow, type Session } from 'electron';
+import * as path from 'node:path';
 import { is } from '@electron-toolkit/utils';
+import { isAllowedRendererFileUrl } from './path-containment';
 import { validateExternalUrl } from './url';
 
 /** Baseline secure webPreferences enforced across every BrowserWindow. */
@@ -35,8 +37,9 @@ function isAllowedAppNavigation(targetUrl: string): boolean {
       return false;
     }
   }
-  // In production only local app bundle file:// loads are allowed.
-  return parsed.protocol === 'file:';
+  // In production only local files strictly inside the packaged out/renderer directory are allowed.
+  const rendererRoot = path.join(app.getAppPath(), 'out', 'renderer');
+  return isAllowedRendererFileUrl(targetUrl, rendererRoot);
 }
 
 /**
