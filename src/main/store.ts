@@ -1,6 +1,6 @@
 import Store from 'electron-store';
 import { getWorkspaceDir } from './paths';
-import { getProfileDir } from './profiles/registry';
+import { getProfileDir, listProfiles } from './profiles/registry';
 import type { ModulesSettings } from './modules/types';
 import type { SearchSettings } from './search/types';
 import { decryptOptionalSecret, encryptOptionalSecret } from './security/secrets';
@@ -471,7 +471,7 @@ export function profileSettingsAt(dir: string): Store<ProfileSettings> {
 
 /**
  * One-time startup migration: re-encrypt any legacy plaintext secrets in workspace/config.json
- * and active profile config.json via safeStorage.
+ * and ALL profile config.json files (active and inactive) via safeStorage.
  */
 export function migrateStoreSecrets(): number {
   let count = 0;
@@ -485,16 +485,21 @@ export function migrateStoreSecrets(): number {
     appStore.set('apiServerWebhookSecret', encryptOptionalSecret(rawWh));
     count++;
   }
-  const ps = activeProfileStore();
-  const rawModules = ps.get('modules');
-  if (rawModules && hasPlaintextModulesSecrets(rawModules)) {
-    ps.set('modules', encryptModulesSettings(rawModules));
-    count++;
-  }
-  const rawSearch = ps.get('search');
-  if (rawSearch && hasPlaintextSearchSecrets(rawSearch)) {
-    ps.set('search', encryptSearchSettings(rawSearch));
-    count++;
+  const profiles = listProfiles();
+  const profileDirs =
+    profiles.length > 0 ? profiles.map((p) => getProfileDir(p.id)) : [getProfileDir()];
+  for (const dir of profileDirs) {
+    const ps = profileSettingsAt(dir);
+    const rawModules = ps.get('modules');
+    if (rawModules && hasPlaintextModulesSecrets(rawModules)) {
+      ps.set('modules', encryptModulesSettings(rawModules));
+      count++;
+    }
+    const rawSearch = ps.get('search');
+    if (rawSearch && hasPlaintextSearchSecrets(rawSearch)) {
+      ps.set('search', encryptSearchSettings(rawSearch));
+      count++;
+    }
   }
   return count;
 }

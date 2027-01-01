@@ -13,9 +13,15 @@ const BLOCKED_APP_NAMES = new Set([
   'cmd.exe',
   'command',
   'command.com',
+  'command prompt',
+  'developer command prompt',
+  'developer powershell',
   'powershell',
   'powershell.exe',
   'windows powershell',
+  'windows powershell ise',
+  'anaconda prompt',
+  'miniconda prompt',
   'pwsh',
   'pwsh.exe',
   'wt',
@@ -78,6 +84,7 @@ const BLOCKED_APP_NAMES = new Set([
   'kitty.exe',
   'git-bash',
   'git-bash.exe',
+  'git bash',
   'node',
   'node.exe',
   'perl',
@@ -142,11 +149,39 @@ const BLOCKED_EXTENSIONS = new Set([
   '.pl',
 ]);
 
-/** Regex patterns matching versioned interpreters (e.g. python3.12, python3.11w, py3). */
+/** Regex patterns matching versioned interpreters and Start Menu shell display names. */
 const BLOCKED_APP_PATTERNS: readonly RegExp[] = [
   /^python[\d.]*w?$/i,
   /^py[\d.]*$/i,
+  /^powershell/i,
+  /\bpowershell\b/i,
+  /\bcommand\s+prompt\b/i,
+  /\bgit\s+bash\b/i,
+  /^windows\s+terminal/i,
 ];
+
+function matchesBlockedApp(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  if (!lower) return false;
+  const base = path.win32.basename(lower);
+  const withoutExe = base.endsWith('.exe') ? base.slice(0, -4) : base;
+  return (
+    BLOCKED_APP_NAMES.has(lower) ||
+    BLOCKED_APP_NAMES.has(base) ||
+    BLOCKED_APP_NAMES.has(withoutExe) ||
+    BLOCKED_APP_PATTERNS.some((re) => re.test(lower) || re.test(withoutExe))
+  );
+}
+
+/**
+ * Defense-in-depth check on a resolved Windows Start Menu entry (both display name and AppID)
+ * so partial queries like "Prompt" or "Git" cannot resolve to Command Prompt / Git Bash / cmd.exe.
+ */
+export function isBlockedStartMenuApp(displayName: string, appId?: string): boolean {
+  if (matchesBlockedApp(displayName)) return true;
+  if (appId && matchesBlockedApp(appId)) return true;
+  return false;
+}
 
 export function checkOpenAppAllowed(
   rawName: string,
@@ -164,12 +199,7 @@ export function checkOpenAppAllowed(
   const withoutExe = base.endsWith('.exe') ? base.slice(0, -4) : base;
   const ext = path.extname(base);
 
-  if (
-    BLOCKED_APP_NAMES.has(trimmed.toLowerCase()) ||
-    BLOCKED_APP_NAMES.has(base) ||
-    BLOCKED_APP_NAMES.has(withoutExe) ||
-    BLOCKED_APP_PATTERNS.some((re) => re.test(withoutExe))
-  ) {
+  if (matchesBlockedApp(trimmed)) {
     return {
       ok: false,
       error: `Launching shell or script interpreter "${trimmed}" is blocked for security.`,

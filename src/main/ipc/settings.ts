@@ -43,7 +43,7 @@ import {
 import { getAnalyticsEnabled, setAnalyticsEnabled } from '../analytics';
 import { getActiveProfileId } from '../profiles/registry';
 import { getMainWindow } from '../window';
-import { syncGlobalPttHotkey } from '../ptt-hotkey';
+import { getGlobalPttHotkeyError, syncGlobalPttHotkey } from '../ptt-hotkey';
 import { notifyAnimationSettings } from './companion';
 
 // IPC пользовательских настроек приложения (домен `settings:`), хранящихся в
@@ -427,11 +427,16 @@ export function registerSettingsHandlers(): void {
   );
 
   // Privacy / background behavior settings (Section 1.7)
-  ipcMain.handle('settings:getBackgroundPrivacy', () => ({
-    quitOnWindowClose: store.get('quitOnWindowClose') === true,
-    muteMicOnTrayHide: store.get('muteMicOnTrayHide') !== false,
-    globalPttHotkey: store.get('globalPttHotkey') ?? '',
-  }));
+  ipcMain.handle('settings:getBackgroundPrivacy', () => {
+    const err = getGlobalPttHotkeyError();
+    return {
+      quitOnWindowClose: store.get('quitOnWindowClose') === true,
+      muteMicOnTrayHide: store.get('muteMicOnTrayHide') !== false,
+      globalPttHotkey: store.get('globalPttHotkey') ?? '',
+      pttRegistered: err === null,
+      pttHotkeyError: err,
+    };
+  });
   ipcMain.handle('settings:setBackgroundPrivacy', (_event, patch: unknown) => {
     if (typeof patch !== 'object' || patch === null) {
       return Promise.reject(new Error('Settings payload must be an object'));
@@ -452,6 +457,7 @@ export function registerSettingsHandlers(): void {
       }
       store.set('muteMicOnTrayHide', muteMicOnTrayHide);
     }
+    let pttRegistered = getGlobalPttHotkeyError() === null;
     if (globalPttHotkey !== undefined) {
       if (typeof globalPttHotkey !== 'string') {
         return Promise.reject(new Error('globalPttHotkey must be a string'));
@@ -459,12 +465,14 @@ export function registerSettingsHandlers(): void {
       const trimmed = globalPttHotkey.trim();
       store.set('globalPttHotkey', trimmed);
       // Apply immediately without requiring an app restart.
-      syncGlobalPttHotkey(trimmed);
+      pttRegistered = syncGlobalPttHotkey(trimmed);
     }
     return {
       quitOnWindowClose: store.get('quitOnWindowClose') === true,
       muteMicOnTrayHide: store.get('muteMicOnTrayHide') !== false,
       globalPttHotkey: store.get('globalPttHotkey') ?? '',
+      pttRegistered,
+      pttHotkeyError: getGlobalPttHotkeyError(),
     };
   });
 

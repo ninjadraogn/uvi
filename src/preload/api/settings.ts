@@ -102,6 +102,8 @@ export interface BackgroundPrivacySettings {
   quitOnWindowClose: boolean;
   muteMicOnTrayHide: boolean;
   globalPttHotkey: string;
+  pttRegistered: boolean;
+  pttHotkeyError: string | null;
 }
 
 export interface AvatarAnimationSettings {

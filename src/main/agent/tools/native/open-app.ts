@@ -38,7 +38,7 @@ import { z } from 'zod';
 import { defineTool } from '../registry';
 import { store } from '../../../store';
 import { buildScrubbedEnv } from '../../../security/env';
-import { checkOpenAppAllowed } from '../../../security/app-launch';
+import { checkOpenAppAllowed, isBlockedStartMenuApp } from '../../../security/app-launch';
 
 /** Результат попытки запуска (внутренний). `launched` — что реально запущено, если имя уточнилось. */
 type LaunchResult = { ok: true; launched?: string } | { ok: false; error: string };
@@ -294,6 +294,12 @@ async function launchWindows(
   if (lookup) {
     const hit = pickStartApp(lookup.apps, name);
     if (hit) {
+      if (isBlockedStartMenuApp(hit.app.name, hit.app.id)) {
+        return {
+          ok: false,
+          error: `Launching shell or script interpreter "${hit.app.name}" is blocked for security.`,
+        };
+      }
       console.log(
         `[open_app] "${name}" → Start menu "${hit.app.name}" (${hit.match}), launching via shell:AppsFolder`,
       );

@@ -24,16 +24,20 @@ function SettingsPrivacyPage(): React.JSX.Element {
 
   const updateBg = async (
     patch: Parameters<typeof window.electronSettings.setBackgroundPrivacy>[0],
-  ): Promise<void> => {
+  ): Promise<BackgroundPrivacyState> => {
     const next = await window.electronSettings.setBackgroundPrivacy(patch);
     setBg(next);
     setPttDraft(next.globalPttHotkey);
+    return next;
   };
 
   const savePtt = async (): Promise<void> => {
-    await updateBg({ globalPttHotkey: pttDraft.trim() });
-    setPttSaved(true);
-    setTimeout(() => setPttSaved(false), 2000);
+    setPttSaved(false);
+    const next = await updateBg({ globalPttHotkey: pttDraft.trim() });
+    if (next.pttRegistered && !next.pttHotkeyError) {
+      setPttSaved(true);
+      setTimeout(() => setPttSaved(false), 2000);
+    }
   };
 
   return (
@@ -99,12 +103,17 @@ function SettingsPrivacyPage(): React.JSX.Element {
               Clear
             </Button>
           )}
-          {pttSaved && (
+          {pttSaved && !bg?.pttHotkeyError && (
             <Text size="xs" c="teal">
               Saved
             </Text>
           )}
         </Group>
+        {bg?.pttHotkeyError && (
+          <Text size="xs" c="red">
+            {bg.pttHotkeyError}
+          </Text>
+        )}
       </Stack>
     </Stack>
   );

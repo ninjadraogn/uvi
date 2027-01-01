@@ -51,7 +51,11 @@ import {
   validateTarballLocation,
   verifyTarballIntegrity,
 } from '../src/main/security/mcp-integrity';
-import { checkOpenAppAllowed, checkOpenPathAllowed } from '../src/main/security/app-launch';
+import {
+  checkOpenAppAllowed,
+  checkOpenPathAllowed,
+  isBlockedStartMenuApp,
+} from '../src/main/security/app-launch';
 import {
   ApiRateLimiter,
   postValidatedWebhook,
@@ -690,10 +694,24 @@ test('open_app rejects path separators and expanded shell/interpreter/LOLBin lis
     'wezterm',
     'kitty',
     'git-bash',
+    'Command Prompt',
+    'Git Bash',
+    'Windows PowerShell',
+    'PowerShell 7',
+    'Windows PowerShell ISE',
+    'Developer PowerShell for VS 2022',
+    'Developer Command Prompt for VS 2022',
   ];
   for (const target of blockedTargets) {
     assert.equal(checkOpenAppAllowed(target).ok, false, `Expected "${target}" to be blocked`);
   }
+  assert.equal(
+    isBlockedStartMenuApp('Command Prompt', '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\cmd.exe'),
+    true,
+  );
+  assert.equal(isBlockedStartMenuApp('Git Bash', 'C:\\Program Files\\Git\\git-bash.exe'), true);
+  assert.equal(isBlockedStartMenuApp('PowerShell 7 (x64)', 'pwsh.exe'), true);
+  assert.equal(isBlockedStartMenuApp('Calculator', 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App'), false);
   assert.equal(checkOpenAppAllowed('Spotify').ok, true);
 });
 
